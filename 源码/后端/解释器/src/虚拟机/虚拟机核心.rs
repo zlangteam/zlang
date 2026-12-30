@@ -359,6 +359,18 @@ pub struct 虚拟机 {
 
     pub 局部变量基址: usize,
 
+    /// 当前执行函数在 `函数表` 中的索引（返回/异常弹帧释放时 O(1) 定位；`usize::MAX` 表示未知）
+    pub 当前函数索引: usize,
+
+    /// ⚡性能⚡ B2：当前帧是否写过可能含句柄（堆引用）的槽位；纯标量帧返回时跳过整帧清零
+    pub 当前帧含句柄: bool,
+
+    /// ⚡性能⚡ B5：周期点批量结算用的待计入步数（每 1000 条指令并入 执行步数）
+    pub 步数累计: u64,
+
+    /// ⚡性能⚡ B3：>8 参数调用时复用的实参缓冲（免每调用分配 Vec）
+    pub 参数缓冲: Vec<运行时值>,
+
     pub 全局变量表: Vec<运行时值>,
 
     // 2026-08-03 删除 系统函数表 字段（死代码：索引真相在 base 分发器::系统调用）
@@ -503,6 +515,12 @@ pub struct 调用帧 {
     pub 操作数栈基址: usize,
 
     pub 返回目标寄存器: Option<usize>,
+
+    /// 调用方当时所处的函数索引（弹帧恢复 `当前函数索引` 用）
+    pub 调用者函数索引: usize,
+
+    /// 调用方帧的「含句柄」标记（弹帧恢复 `当前帧含句柄` 用）
+    pub 调用者帧含句柄: bool,
 
 }
 
@@ -673,6 +691,14 @@ impl 虚拟机 {
             局部变量表: vec![],
 
             局部变量基址: 0,
+
+            当前函数索引: usize::MAX,
+
+            当前帧含句柄: false,
+
+            步数累计: 0,
+
+            参数缓冲: Vec::new(),
 
             全局变量表: vec![],
 
@@ -967,6 +993,7 @@ impl 虚拟机 {
         } else {
             0
         };
+        self.当前函数索引 = if 入口函数索引 < self.函数表.len() { 入口函数索引 } else { usize::MAX };
 
         // 统一架构：常量池直接持有运行时句柄，引用计数由 GC 管理
 
@@ -1089,16 +1116,25 @@ impl 虚拟机 {
     }
 
     fn 帧级批量释放(&mut self) {
-        let 诊断 = std::env::var("智语言_帧释诊断").is_ok();
+        // 诊断开关每进程只读一次环境变量（原先每次返回都查 env，递归/循环热路径开销极大）
+        static 诊断开关: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let 诊断 = *诊断开关.get_or_init(|| std::env::var("智语言_帧释诊断").is_ok());
         if !base::值类型::帧级释放启用() {
             if 诊断 { eprintln!("[帧释诊断] 门控关闭 ⇒ 直接返回"); }
             return;
         }
         let ip = self.指令指针;
-        let Some(索引) = self.函数表.iter().position(|f| {
+        let 函数命中 = |f: &函数元数据| {
             let 起 = f.代码偏移 as usize;
             ip >= 起 && ip < 起 + f.代码长度 as usize
-        }) else {
+        };
+        // O(1) 快路径：由调用/返回维护的当前函数索引；IP 区间校验失败时回退线性扫描
+        let 索引 = if self.当前函数索引 < self.函数表.len() && 函数命中(&self.函数表[self.当前函数索引]) {
+            Some(self.当前函数索引)
+        } else {
+            self.函数表.iter().position(函数命中)
+        };
+        let Some(索引) = 索引 else {
             if 诊断 { eprintln!("[帧释诊断] IP={} 未落在任何函数代码区间 ⇒ 返回（函数定位失败）", ip); }
             return;
         };
@@ -1110,18 +1146,19 @@ impl 虚拟机 {
             );
         }
         // ⚡清单**直接取自字节码**（V5 拥有型槽段 ⇒ 函数元数据）——不依赖任何跨表按名/按序查。
-        let 清单 = self.函数表[索引].拥有型槽索引.clone();
+        let 清单 = &self.函数表[索引].拥有型槽索引;
         if 清单.is_empty() { return; }
         let 帧基址 = self.局部变量基址;
-        let 绝对清单: Vec<usize> = 清单.iter().map(|i| i + 帧基址).collect();
+        // 零分配：绝对槽基址 = 局部变量表首地址 + 帧基址 × 运行时值槽步长；清单直接借用（相对索引）
+        let 槽基址 = self.局部变量表.as_ptr() as usize + 帧基址 * std::mem::size_of::<运行时值>();
         // 🔁 阶段 3b（2026-09-23）**UFC-v2**：改调 base 的**释放相**（单一实现，顺序知识不再本地重复）✓
         //   门控（`帧级释放启用()`）已内化到 `帧消亡_释放`；此处保留顶部早退以省去函数定位开销与诊断输出 ✓
         //   清单下标须**相对块基址**（本引擎的"块基址"= `局部变量表` 起点）⇒ 传入**绝对清单** ✓
         base::值类型::帧消亡_释放(
             base::值类型::帧槽布局::运行时值,
-            self.局部变量表.as_ptr() as usize,
-            绝对清单.as_ptr() as usize,
-            绝对清单.len(),
+            槽基址,
+            清单.as_ptr() as usize,
+            清单.len(),
         );
     }
 
@@ -1142,6 +1179,13 @@ impl 虚拟机 {
     /// 收益：① 悬垂计数归零（指标恢复判别力）；② 顶层帧（启动程序，**不 truncate**）不再残留陈旧句柄
     ///   ⇒ 不会在 id 复用后被误读为有效对象（潜在错值隐患）。
     fn 清当前帧槽(&mut self) {
+        // ⚡性能⚡ B2：纯标量帧（未写过句柄）无陈旧句柄根可清 ⇒ 跳过整帧清零。
+        //   语义等价：根枚举只关心 标签==句柄；释放已由 帧级批量释放 完成。
+        //   写过句柄（实参/写结果/返回写回/间接存储/任务恢复保守置真）才走 base 整帧清零。
+        if !self.当前帧含句柄 {
+            return;
+        }
+
         // 🔁 阶段 3b（2026-09-23）**UFC-v2**：改调 base 的**清零相**（单一实现）✓
         //   ⚠ 调用时机不变：**必须**在 `读带标记操作数()` **之后**（返回值操作数可能仍在本帧槽内，
         //     见本方法上方注释的实测记录）⇒ 这是"两相拆分"的**唯一理由**，已在 base 侧文档化 ✓
@@ -1206,6 +1250,7 @@ impl 虚拟机 {
         let _根守卫 = 根提供者守卫::启用(self as *mut 虚拟机 as usize);
 
         self.执行步数 = 0;
+        self.步数累计 = 0;
 
         // ⚡统一⚡ 调试器行号映射 复用 VM 调试信息（Vec<(偏移,行,列)>）：
         // 原调试器 附着/源码映射 从未被外部调用 → 已附着=false → 断点/单步 恒关闭（功能缺陷）。
@@ -1218,77 +1263,49 @@ impl 虚拟机 {
         }
 
         while self.指令指针 < self.代码.len() {
-            self.执行步数 += 1;
+            // ⚡性能⚡ B5：步数/超时检查合并到周期点（每 1000 条指令，与任务让出点同频）。
+            //   逐条只做一次自增；周期点统一结算 执行步数 并检查最大步数/定时器/任务让出。
+            //   最大步数阈值误差 ≤ 1000 步；调试器附着时仍逐条检查中断（断点/单步）。
+            self.步数累计 += 1;
 
-            if self.执行步数 > self.最大步数 {
-
-                if !self.抑制异常打印 {
-                    eprintln!("[VM错误] 超过最大步数限制({}), 可能无限循环, 强制退出", self.最大步数);
-                }
-
-                self.异常激活 = true;
-
-                self.异常信息类型 = "超时".to_string();
-
-                self.异常信息描述 = if self.超时秒数 > 0 {
-                    format!("运行超时（>{}秒）", self.超时秒数)
-                } else {
-                    format!("超过最大步数限制({})", self.最大步数)
-                };
-
-                return;
-
-            }
-
-            if self.调试跟踪 && self.执行步数 <= 50 {
-
-                // 禁用 TRACE 避免 stderr 污染输出
-
-            }
-
-            let 需要中断 = if let Some(ref 调试器) = self.调试器 {
-
-                调试器.是否需要中断(self.指令指针)
-
-            } else { false };
-
-            if 需要中断 {
-
+            if self.调试器.is_some() {
                 let mut 调试器_临时 = self.调试器.take();
-
                 if let Some(ref mut 调试器) = 调试器_临时 {
-
-                    self.进入调试交互(调试器);
-
+                    if 调试器.是否需要中断(self.指令指针) {
+                        self.进入调试交互(调试器);
+                    }
                 }
-
                 self.调试器 = 调试器_临时;
-
             }
-
-
 
             self.时间片计数器 -= 1;
 
             if self.时间片计数器 == 0 {
-
                 self.时间片计数器 = 1000;
 
-                // 任务切换前检查定时器（Go/Erlang 风格：在调度决策点检查）
-
-                self.检查定时器();
-
-                if !self.任务就绪队列.is_empty() {
-
-                    self.任务让出();
-
+                self.执行步数 += self.步数累计;
+                self.步数累计 = 0;
+                if self.执行步数 > self.最大步数 {
+                    if !self.抑制异常打印 {
+                        eprintln!("[VM错误] 超过最大步数限制({}), 可能无限循环, 强制退出", self.最大步数);
+                    }
+                    self.异常激活 = true;
+                    self.异常信息类型 = "超时".to_string();
+                    self.异常信息描述 = if self.超时秒数 > 0 {
+                        format!("运行超时（>{}秒）", self.超时秒数)
+                    } else {
+                        format!("超过最大步数限制({})", self.最大步数)
+                    };
                     return;
-
                 }
 
+                // 任务切换前检查定时器（Go/Erlang 风格：在调度决策点检查）
+                self.检查定时器();
+                if !self.任务就绪队列.is_empty() {
+                    self.任务让出();
+                    return;
+                }
             }
-
-
 
             let op = self.代码[self.指令指针];
 
@@ -1304,11 +1321,13 @@ impl 虚拟机 {
 
                 // ===== 算术 =====
 
-                字节码格式::操作码::加法 => { self.二元整数算术(|a, b| base::堆操作::整数算术(操作码到堆操作(&底层操作码::加法).unwrap(), a, b), |vm, a, b| vm.调用堆操作(操作码到堆操作(&底层操作码::加法).unwrap(), &[a, b])); }
+                // ⚡性能⚡ 整数快路径直接使用 wrapping_*（与 base 整数算术 堆_加法/减法/乘法 对整数对的结果逐位一致；
+                //   编译侧经 溢出检测快路径+溢出回退 base，结果同为补码回绕）⇒ 双模式语义零漂移。
+                字节码格式::操作码::加法 => { self.二元整数算术(|a, b| a.wrapping_add(b), |vm, a, b| vm.调用堆操作(操作码到堆操作(&底层操作码::加法).unwrap(), &[a, b])); }
 
-                字节码格式::操作码::减法 => { self.二元整数算术(|a, b| base::堆操作::整数算术(操作码到堆操作(&底层操作码::减法).unwrap(), a, b), |vm, a, b| vm.调用堆操作(操作码到堆操作(&底层操作码::减法).unwrap(), &[a, b])); }
+                字节码格式::操作码::减法 => { self.二元整数算术(|a, b| a.wrapping_sub(b), |vm, a, b| vm.调用堆操作(操作码到堆操作(&底层操作码::减法).unwrap(), &[a, b])); }
 
-                字节码格式::操作码::乘法 => { self.二元整数算术(|a, b| base::堆操作::整数算术(操作码到堆操作(&底层操作码::乘法).unwrap(), a, b), |vm, a, b| vm.调用堆操作(操作码到堆操作(&底层操作码::乘法).unwrap(), &[a, b])); }
+                字节码格式::操作码::乘法 => { self.二元整数算术(|a, b| a.wrapping_mul(b), |vm, a, b| vm.调用堆操作(操作码到堆操作(&底层操作码::乘法).unwrap(), &[a, b])); }
 
                 字节码格式::操作码::除法 => {
 
@@ -1318,16 +1337,13 @@ impl 虚拟机 {
 
                 }
 
-                字节码格式::操作码::整除 => {
-                // ⚡双模式⚡: 统一委托运行时 堆_整除（floor 向下取整整除，三类型支持，除零抛异常），与编译器一致
-                self.二元寄存器指令(|vm, a, b| vm.调用堆操作(操作码到堆操作(&底层操作码::整除).unwrap(), &[a, b]));
-            }
+                字节码格式::操作码::整除 => { self.二元整除(); }
 
-                字节码格式::操作码::取余 => { self.二元寄存器指令(|vm, a, b| vm.调用堆操作(操作码到堆操作(&底层操作码::取余).unwrap(), &[a, b])); }
+                字节码格式::操作码::取余 => { self.二元取余(); }
 
                 字节码格式::操作码::幂 => { self.二元寄存器指令(|vm, a, b| vm.调用堆操作(操作码到堆操作(&底层操作码::幂).unwrap(), &[a, b])); }
 
-                字节码格式::操作码::取负 => { self.一元寄存器指令(|vm, v| vm.调用堆操作(操作码到堆操作(&底层操作码::取负).unwrap(), &[v])); }
+                字节码格式::操作码::取负 => { self.一元取负(); }
 
 
 
@@ -1339,35 +1355,17 @@ impl 虚拟机 {
 
                 // 会被判为不等，破坏所有字符串判定语义。
 
-                字节码格式::操作码::等于 => {
+                字节码格式::操作码::等于 => { self.二元数值比较(|a, b| a == b, |a, b| a == b, base::堆操作::堆_实例相等, false); }
 
-                    // ⚡双模式⚡ A2: == 内容比较统一走运行时 堆_实例相等（与编译器一致）；结构体逐字段比较自动受益
+                字节码格式::操作码::不等于 => { self.二元数值比较(|a, b| a != b, |a, b| a != b, base::堆操作::堆_实例相等, true); }
 
-                    self.二元寄存器指令(|vm, a, b| {
-                        vm.调用堆操作(操作码到堆操作(&底层操作码::等于).unwrap(), &[a, b])
-                    });
+                字节码格式::操作码::小于 => { self.二元数值比较(|a, b| a < b, |a, b| a < b, base::堆操作::堆_小于, false); }
 
-                }
+                字节码格式::操作码::大于 => { self.二元数值比较(|a, b| a > b, |a, b| a > b, base::堆操作::堆_大于, false); }
 
-                字节码格式::操作码::不等于 => {
+                字节码格式::操作码::小于等于 => { self.二元数值比较(|a, b| a <= b, |a, b| a <= b, base::堆操作::堆_小于等于, false); }
 
-                    self.二元寄存器指令(|vm, a, b| {
-
-                        let r = vm.调用堆操作(操作码到堆操作(&底层操作码::等于).unwrap(), &[a, b]);
-
-                        运行时值::逻辑(!vm.逻辑(&r))
-
-                    });
-
-                }
-
-                字节码格式::操作码::小于 => { self.二元寄存器指令(|vm, a, b| vm.调用堆操作(操作码到堆操作(&底层操作码::小于).unwrap(), &[a, b])); }
-
-                字节码格式::操作码::大于 => { self.二元寄存器指令(|vm, a, b| vm.调用堆操作(操作码到堆操作(&底层操作码::大于).unwrap(), &[a, b])); }
-
-                字节码格式::操作码::小于等于 => { self.二元寄存器指令(|vm, a, b| vm.调用堆操作(操作码到堆操作(&底层操作码::小于等于).unwrap(), &[a, b])); }
-
-                字节码格式::操作码::大于等于 => { self.二元寄存器指令(|vm, a, b| vm.调用堆操作(操作码到堆操作(&底层操作码::大于等于).unwrap(), &[a, b])); }
+                字节码格式::操作码::大于等于 => { self.二元数值比较(|a, b| a >= b, |a, b| a >= b, base::堆操作::堆_大于等于, false); }
 
                 字节码格式::操作码::实例相等 => {
 
@@ -1387,11 +1385,11 @@ impl 虚拟机 {
 
                 // ===== 逻辑 =====
 
-                字节码格式::操作码::逻辑与 => { self.二元寄存器指令(|vm, a, b| vm.调用堆操作(操作码到堆操作(&底层操作码::逻辑与).unwrap(), &[a, b])); }
+                字节码格式::操作码::逻辑与 => { self.二元逻辑运算(false); }
 
-                字节码格式::操作码::逻辑或 => { self.二元寄存器指令(|vm, a, b| vm.调用堆操作(操作码到堆操作(&底层操作码::逻辑或).unwrap(), &[a, b])); }
+                字节码格式::操作码::逻辑或 => { self.二元逻辑运算(true); }
 
-                字节码格式::操作码::逻辑非 => { self.一元寄存器指令(|vm, v| vm.调用堆操作(操作码到堆操作(&底层操作码::逻辑非).unwrap(), &[v])); }
+                字节码格式::操作码::逻辑非 => { self.一元逻辑非(); }
 
                 字节码格式::操作码::属于 => { self.二元寄存器指令(|vm, a, b| vm.调用堆操作(操作码到堆操作(&底层操作码::属于).unwrap(), &[a, b])); } // ⚡双模式⚡ 操作数1=元素, 操作数2=容器
 
@@ -1403,17 +1401,17 @@ impl 虚拟机 {
 
                 // ===== 位运算 =====
 
-                字节码格式::操作码::位与 => { self.二元寄存器指令(|vm, a, b| vm.调用堆操作(操作码到堆操作(&底层操作码::位与).unwrap(), &[a, b])); }
+                字节码格式::操作码::位与 => { self.二元位运算(0, base::堆操作::堆_位与); }
 
-                字节码格式::操作码::位或 => { self.二元寄存器指令(|vm, a, b| vm.调用堆操作(操作码到堆操作(&底层操作码::位或).unwrap(), &[a, b])); }
+                字节码格式::操作码::位或 => { self.二元位运算(1, base::堆操作::堆_位或); }
 
-                字节码格式::操作码::位非 => { self.一元寄存器指令(|vm, v| vm.调用堆操作(操作码到堆操作(&底层操作码::位非).unwrap(), &[v])); }
+                字节码格式::操作码::位非 => { self.一元位非(); }
 
-                字节码格式::操作码::异或 => { self.二元寄存器指令(|vm, a, b| vm.调用堆操作(操作码到堆操作(&底层操作码::异或).unwrap(), &[a, b])); }
+                字节码格式::操作码::异或 => { self.二元位运算(2, base::堆操作::堆_异或); }
 
-                字节码格式::操作码::左移 => { self.二元寄存器指令(|vm, a, b| vm.调用堆操作(操作码到堆操作(&底层操作码::左移).unwrap(), &[a, b])); }
+                字节码格式::操作码::左移 => { self.二元位运算(3, base::堆操作::堆_左移); }
 
-                字节码格式::操作码::右移 => { self.二元寄存器指令(|vm, a, b| vm.调用堆操作(操作码到堆操作(&底层操作码::右移).unwrap(), &[a, b])); }
+                字节码格式::操作码::右移 => { self.二元位运算(4, base::堆操作::堆_右移); }
 
 
 
@@ -1525,6 +1523,10 @@ impl 虚拟机 {
 
                             self.指令指针 = frame.返回地址;
 
+                            self.当前函数索引 = frame.调用者函数索引;
+
+                            self.当前帧含句柄 = frame.调用者帧含句柄;
+
                             self.局部变量表.truncate(self.局部变量基址);
 
                             self.局部变量基址 = frame.局部变量基址;
@@ -1549,6 +1551,10 @@ impl 虚拟机 {
 
                         self.指令指针 = frame.返回地址;
 
+                        self.当前函数索引 = frame.调用者函数索引;
+
+                        self.当前帧含句柄 = frame.调用者帧含句柄;
+
                         // 统一架构：GC自动管理引用计数，无需手动释放
 
                         // 局部变量表槽位随调用帧弹出自然丢弃
@@ -1561,9 +1567,11 @@ impl 虚拟机 {
 
                         if let Some(dest_idx) = frame.返回目标寄存器 {
 
-                            while self.局部变量表.len() <= dest_idx {
+                            if ret.标签 == 标签_句柄 { self.当前帧含句柄 = true; }
 
-                                self.局部变量表.push(运行时值::空值());
+                            if dest_idx >= self.局部变量表.len() {
+
+                                self.局部变量表.resize(dest_idx + 1, 运行时值::空值());
 
                             }
 
@@ -2096,6 +2104,8 @@ impl 虚拟机 {
                     self.帧级批量释放();
                     if let Some(frame) = self.调用帧栈.pop() {
                         self.指令指针 = frame.返回地址;
+                        self.当前函数索引 = frame.调用者函数索引;
+                        self.当前帧含句柄 = frame.调用者帧含句柄;
                         self.局部变量表.truncate(self.局部变量基址);
                         self.局部变量基址 = frame.局部变量基址;
                         self.操作数栈.truncate(frame.操作数栈基址);
@@ -2217,6 +2227,8 @@ impl 虚拟机 {
 
             while self.局部变量表.len() <= idx { self.局部变量表.push(运行时值::空值()); }
 
+            if val.标签 == 标签_句柄 { self.当前帧含句柄 = true; }
+
             self.局部变量表[idx] = val;
 
         }
@@ -2285,7 +2297,9 @@ impl 虚拟机 {
 
 
 
-        let mut 参数列表: Vec<运行时值> = Vec::with_capacity(参数个数 as usize);
+        let mut 参数列表 = std::mem::take(&mut self.参数缓冲);
+        参数列表.clear();
+        参数列表.reserve(参数个数 as usize);
 
         for _ in 0..参数个数 {
 
@@ -2328,7 +2342,9 @@ impl 虚拟机 {
 
         let mut 完整参数 = 捕获变量;
 
-        完整参数.extend(参数列表);
+        完整参数.extend(参数列表.drain(..));
+
+        self.参数缓冲 = 参数列表;
 
 
 
@@ -2338,7 +2354,10 @@ impl 虚拟机 {
 
         if fi < self.函数表.len() {
 
-                let meta = self.函数表[fi].clone();
+                let (代码偏移, 参数数量, 局部变量数量) = {
+                    let meta = &self.函数表[fi];
+                    (meta.代码偏移 as usize, meta.参数数量 as usize, meta.局部变量数量 as usize)
+                };
 
                 let 返回目标 = if let 操作数源::寄存器(idx) = dest { Some(idx) } else { None };
 
@@ -2351,21 +2370,25 @@ impl 虚拟机 {
                     return;
                 }
 
-                let frame = 调用帧 { 返回地址: self.指令指针, 局部变量基址: self.局部变量基址, 操作数栈基址: self.操作数栈.len(), 返回目标寄存器: 返回目标 };
+                let frame = 调用帧 { 返回地址: self.指令指针, 局部变量基址: self.局部变量基址, 操作数栈基址: self.操作数栈.len(), 返回目标寄存器: 返回目标, 调用者函数索引: self.当前函数索引, 调用者帧含句柄: self.当前帧含句柄 };
 
                 self.调用帧栈.push(frame);
+
+                self.当前函数索引 = fi;
+
+                self.当前帧含句柄 = 完整参数.iter().any(|v| v.标签 == 标签_句柄);
 
                 self.局部变量基址 = self.局部变量表.len();
 
                 self.局部变量表.push(运行时值::空值());
 
-                for arg in 完整参数 { self.局部变量表.push(arg); }
+                self.局部变量表.extend(完整参数);
 
-                let 已分配 = 1 + meta.参数数量 as usize;
+                let 已分配 = 1 + 参数数量;
 
-                for _ in 已分配..meta.局部变量数量 as usize { self.局部变量表.push(运行时值::空值()); }
+                if 已分配 < 局部变量数量 { self.局部变量表.resize(self.局部变量表.len() + (局部变量数量 - 已分配), 运行时值::空值()); }
 
-                self.指令指针 = meta.代码偏移 as usize;
+                self.指令指针 = 代码偏移;
 
                 return;
 
@@ -2387,6 +2410,7 @@ impl 虚拟机 {
 
 
 
+    #[inline]
     pub(crate) fn 解析操作数(&mut self) -> 操作数源 {
 
         let tag = self.代码[self.指令指针]; self.指令指针 += 1;
@@ -2424,6 +2448,7 @@ impl 虚拟机 {
 
 
 
+    #[inline]
     pub(crate) fn 取值(&self, src: &操作数源) -> 运行时值 {
 
         match src {
@@ -2446,6 +2471,7 @@ impl 虚拟机 {
 
 
 
+    #[inline]
     pub(crate) fn 写结果(&mut self, dest: &操作数源, val: 运行时值) {
 
         match dest {
@@ -2460,7 +2486,9 @@ impl 虚拟机 {
 
                 // 写入
 
-                while self.局部变量表.len() <= *idx { self.局部变量表.push(运行时值::空值()); }
+                if val.标签 == 标签_句柄 { self.当前帧含句柄 = true; }
+
+                if *idx >= self.局部变量表.len() { self.局部变量表.resize(*idx + 1, 运行时值::空值()); }
 
                 self.局部变量表[*idx] = val;
 
@@ -2472,7 +2500,7 @@ impl 虚拟机 {
                 //   不再映射 智语言_清除待处理()/智语言_抛出异常，直接写全局变量表。
                 // 统一架构：GC自动管理引用计数，无需手动释放
 
-                while self.全局变量表.len() <= *idx { self.全局变量表.push(运行时值::空值()); }
+                if *idx >= self.全局变量表.len() { self.全局变量表.resize(*idx + 1, 运行时值::空值()); }
 
                 self.全局变量表[*idx] = val;
 
@@ -2486,6 +2514,7 @@ impl 虚拟机 {
 
 
 
+    #[inline]
     pub(crate) fn 读带标记操作数(&mut self) -> 运行时值 {
 
         match self.解析操作数() {
@@ -2569,6 +2598,169 @@ impl 虚拟机 {
         self.写结果(&dest, result);
     }
 
+    /// ⚡性能⚡ 逻辑真值（与 base 真值 一致）：逻辑/整数 且 载荷非零为真，其余为假。
+    #[inline]
+    fn 值真值(v: &运行时值) -> bool {
+        matches!(v.标签, 标签_逻辑 | 标签_整数) && v.整数 != 0
+    }
+
+    /// ⚡性能⚡ 数值比较快路径：整数对/小数对原生比较（结果 逻辑 0/1，与 base 堆_小于/等于 等一致），
+    /// 其余类型（文本/结构体/混合标签/空值等）回退 base 统一实现。
+    fn 二元数值比较(
+        &mut self,
+        整数比较: fn(i64, i64) -> bool,
+        浮点比较: fn(f64, f64) -> bool,
+        慢堆操作: usize,
+        慢路径取反: bool,
+    ) {
+        let _count = self.代码[self.指令指针];
+        self.指令指针 += 1;
+        let dest = self.解析操作数();
+        let src1 = self.解析操作数();
+        let src2 = self.解析操作数();
+        let v1 = self.取值(&src1);
+        let v2 = self.取值(&src2);
+        let 快 = if v1.标签 == base::值类型::标签_整数 && v2.标签 == base::值类型::标签_整数 {
+            Some(整数比较(v1.整数, v2.整数))
+        } else if v1.标签 == base::值类型::标签_小数 && v2.标签 == base::值类型::标签_小数 {
+            Some(浮点比较(v1.小数, v2.小数))
+        } else {
+            None
+        };
+        let result = match 快 {
+            Some(b) => 运行时值::逻辑(b),
+            None => {
+                let r = self.调用堆操作(慢堆操作, &[v1, v2]);
+                if 慢路径取反 { 运行时值::逻辑(!self.逻辑(&r)) } else { r }
+            }
+        };
+        self.写结果(&dest, result);
+    }
+
+    fn 二元逻辑运算(&mut self, 是或: bool) {
+        let _count = self.代码[self.指令指针];
+        self.指令指针 += 1;
+        let dest = self.解析操作数();
+        let src1 = self.解析操作数();
+        let src2 = self.解析操作数();
+        let v1 = self.取值(&src1);
+        let v2 = self.取值(&src2);
+        let a = Self::值真值(&v1);
+        let b = Self::值真值(&v2);
+        self.写结果(&dest, 运行时值::逻辑(if 是或 { a || b } else { a && b }));
+    }
+
+    fn 一元逻辑非(&mut self) {
+        let _count = self.代码[self.指令指针];
+        self.指令指针 += 1;
+        let dest = self.解析操作数();
+        let src = self.解析操作数();
+        let v = self.取值(&src);
+        self.写结果(&dest, 运行时值::逻辑(!Self::值真值(&v)));
+    }
+
+    /// ⚡性能⚡ 整数二元位运算快路径（与 base 堆_位与/或/异或/左移/右移 整数语义一致：
+    /// 移位量按模 64）；非整数对回退 base（抛可捕获的类型错误）。
+    fn 二元位运算(&mut self, 种类: u8, 慢堆操作: usize) {
+        let _count = self.代码[self.指令指针];
+        self.指令指针 += 1;
+        let dest = self.解析操作数();
+        let src1 = self.解析操作数();
+        let src2 = self.解析操作数();
+        let v1 = self.取值(&src1);
+        let v2 = self.取值(&src2);
+        let result = if v1.标签 == 标签_整数 && v2.标签 == 标签_整数 {
+            let (a, b) = (v1.整数, v2.整数);
+            let r = match 种类 {
+                0 => a & b,
+                1 => a | b,
+                2 => a ^ b,
+                3 => a.wrapping_shl(b as u32),
+                _ => a.wrapping_shr(b as u32),
+            };
+            运行时值::整数(r)
+        } else {
+            self.调用堆操作(慢堆操作, &[v1, v2])
+        };
+        self.写结果(&dest, result);
+    }
+
+    fn 一元位非(&mut self) {
+        let _count = self.代码[self.指令指针];
+        self.指令指针 += 1;
+        let dest = self.解析操作数();
+        let src = self.解析操作数();
+        let v = self.取值(&src);
+        let result = if v.标签 == 标签_整数 {
+            运行时值::整数(!v.整数)
+        } else {
+            self.调用堆操作(base::堆操作::堆_位非, &[v])
+        };
+        self.写结果(&dest, result);
+    }
+
+    /// 取负快路径：整数 wrapping_neg / 小数 fneg；其余回退 base（返回空值）。
+    fn 一元取负(&mut self) {
+        let _count = self.代码[self.指令指针];
+        self.指令指针 += 1;
+        let dest = self.解析操作数();
+        let src = self.解析操作数();
+        let v = self.取值(&src);
+        let result = match v.标签 {
+            标签_整数 => 运行时值::整数(v.整数.wrapping_neg()),
+            标签_小数 => 运行时值::小数(-v.小数),
+            _ => self.调用堆操作(base::堆操作::堆_取负, &[v]),
+        };
+        self.写结果(&dest, result);
+    }
+
+    /// 整除（`%%`）快路径：整数对且除数非零且非 (i64::MIN, -1) ⇒ 原生 floor 整除；
+    /// 其余（小数/除零/边界）回退 base（小数 floor、除零抛异常）。
+    fn 二元整除(&mut self) {
+        let _count = self.代码[self.指令指针];
+        self.指令指针 += 1;
+        let dest = self.解析操作数();
+        let src1 = self.解析操作数();
+        let src2 = self.解析操作数();
+        let v1 = self.取值(&src1);
+        let v2 = self.取值(&src2);
+        let result = if v1.标签 == 标签_整数 && v2.标签 == 标签_整数
+            && v2.整数 != 0 && !(v1.整数 == i64::MIN && v2.整数 == -1)
+        {
+            let (x, y) = (v1.整数, v2.整数);
+            let mut q = x / y;
+            let r = x % y;
+            if r != 0 && ((r < 0) != (y < 0)) { q -= 1; }
+            运行时值::整数(q)
+        } else {
+            self.调用堆操作(base::堆操作::堆_整除, &[v1, v2])
+        };
+        self.写结果(&dest, result);
+    }
+
+    /// 取余（`%`）快路径：整数对且除数非零且非 (i64::MIN, -1) ⇒ 欧几里得非负余数；
+    /// 其余回退 base（小数 rem_euclid、除零抛异常）。
+    fn 二元取余(&mut self) {
+        let _count = self.代码[self.指令指针];
+        self.指令指针 += 1;
+        let dest = self.解析操作数();
+        let src1 = self.解析操作数();
+        let src2 = self.解析操作数();
+        let v1 = self.取值(&src1);
+        let v2 = self.取值(&src2);
+        let result = if v1.标签 == 标签_整数 && v2.标签 == 标签_整数
+            && v2.整数 != 0 && !(v1.整数 == i64::MIN && v2.整数 == -1)
+        {
+            let (x, y) = (v1.整数, v2.整数);
+            let r = x % y;
+            let r = if r < 0 { r.wrapping_add(y.wrapping_abs()) } else { r };
+            运行时值::整数(r)
+        } else {
+            self.调用堆操作(base::堆操作::堆_取余, &[v1, v2])
+        };
+        self.写结果(&dest, result);
+    }
+
 
 
     pub(crate) fn 三元寄存器指令<F>(&mut self, f: F) where F: FnOnce(&mut Self, 运行时值, 运行时值, 运行时值) -> 运行时值 {
@@ -2629,13 +2821,18 @@ impl 虚拟机 {
 
     fn 执行条件跳转寄存器(&mut self) {
 
-        let cond = self.读带标记操作数();
+        // 直接读真值，避免把 32 字节 运行时值 克隆到临时变量
+        let 真 = match self.解析操作数() {
+            操作数源::寄存器(idx) => self.局部变量表.get(idx).map_or(false, 虚拟机::值真值),
+            操作数源::全局寄存器(idx) => self.全局变量表.get(idx).map_or(false, 虚拟机::值真值),
+            操作数源::立即值(v) => 虚拟机::值真值(&v),
+        };
 
-        let 真 = self.读u32() as usize;
+        let 目标真 = self.读u32() as usize;
 
-        let 假 = self.读u32() as usize;
+        let 目标假 = self.读u32() as usize;
 
-        self.指令指针 = if self.逻辑(&cond) { 真 } else { 假 };
+        self.指令指针 = if 真 { 目标真 } else { 目标假 };
 
     }
 
@@ -2657,17 +2854,39 @@ impl 虚拟机 {
 
         let dest = self.解析操作数();
 
+        // 用户函数直通路径：实参读入栈缓冲（<=8 个，避免每调用一次堆分配 Vec），不克隆函数元数据
+        if 函数索引 >= frontend::底层表示::模块结构::用户函数索引基址 {
+            let func_idx = 函数索引 - frontend::底层表示::模块结构::用户函数索引基址;
+            if func_idx < self.函数表.len() {
+                let 数量 = 参数个数 as usize;
+                if 数量 <= 8 {
+                    let mut 栈参: [运行时值; 8] = std::array::from_fn(|_| 运行时值::空值());
+                    for i in 0..数量 { 栈参[i] = self.读带标记操作数(); }
+                    self.进入用户函数帧(func_idx, &dest, &栈参[..数量]);
+                } else {
+                    let mut 参数缓冲 = std::mem::take(&mut self.参数缓冲);
+                    参数缓冲.clear();
+                    for _ in 0..数量 { 参数缓冲.push(self.读带标记操作数()); }
+                    self.进入用户函数帧(func_idx, &dest, &参数缓冲);
+                    self.参数缓冲 = 参数缓冲;
+                }
+            } else {
+                for _ in 0..参数个数 { let _ = self.读带标记操作数(); }
+                eprintln!("[VM警告] 调用未定义的函数(索引{}), 返回空值", 函数索引);
+                self.写结果(&dest, 运行时值::空值());
+            }
+            return;
+        }
 
-
-        let mut 参数列表: Vec<运行时值> = Vec::with_capacity(参数个数 as usize);
+        let mut 参数列表 = std::mem::take(&mut self.参数缓冲);
+        参数列表.clear();
+        参数列表.reserve(参数个数 as usize);
 
         for _ in 0..参数个数 {
 
             参数列表.push(self.读带标记操作数());
 
         }
-
-
 
         if 函数索引 < 8 {
 
@@ -2719,6 +2938,8 @@ impl 虚拟机 {
 
             };
 
+            self.参数缓冲 = 参数列表;
+
             // ⚡双模式⚡ A5: 内联核心系统函数（如 整数() 文本解析失败）经线程局部异常标志抛出。
 
             //   此处桥接到 VM 触发异常（与除零/越界同源），运行循环将跳转 catch。
@@ -2739,7 +2960,7 @@ impl 虚拟机 {
 
             self.写结果(&dest, result);
 
-        } else if 函数索引 < frontend::底层表示::模块结构::用户函数索引基址 {
+        } else {
 
             // ── V3: 系统函数计入步数（0..用户函数索引基址 为系统函数空间）──
 
@@ -2750,6 +2971,7 @@ impl 虚拟机 {
             let 调用前待处理 = base::异常运行时::智语言_异常待处理();
 
             let result = self.分发系统函数寄存器(函数索引, &参数列表);
+            self.参数缓冲 = 参数列表;
 
 
 
@@ -2793,65 +3015,47 @@ impl 虚拟机 {
 
             self.写结果(&dest, result);
 
-            } else if 函数索引 >= frontend::底层表示::模块结构::用户函数索引基址 {
-
-                let func_idx = 函数索引 - frontend::底层表示::模块结构::用户函数索引基址;
-
-                if func_idx < self.函数表.len() {
-
-                    let meta = self.函数表[func_idx].clone();
-
-                let 返回目标 = if let 操作数源::寄存器(idx) = dest { Some(idx) } else { None };
-
-                // ── 失控递归防护：调用帧栈深度超上限抛「栈溢出」异常（可被 捕获 捕获）──
-                // 走 触发异常 标准入口（而非手动置位）：它同步写 base 线程局部载荷、
-                // 构造堆栈并置待处理，由主循环统一派发——手动置位会留下不一致的派发状态，
-                // 导致捕获后末尾语句被重复执行（与编译模式输出分叉）。
-                if self.调用帧栈.len() >= self.最大调用深度 {
-                    self.触发异常("栈溢出", format!("函数调用递归深度超过上限({})，可能存在失控递归", self.最大调用深度));
-                    return;
-                }
-
-                let frame = 调用帧 { 返回地址: self.指令指针, 局部变量基址: self.局部变量基址, 操作数栈基址: self.操作数栈.len(), 返回目标寄存器: 返回目标 };
-
-                self.调用帧栈.push(frame);
-
-                self.局部变量基址 = self.局部变量表.len();
-
-                self.局部变量表.push(运行时值::空值());
-
-
-
-            // ── 统一架构：参数传递——运行时值直接入栈，GC自动管理引用 ──
-
-            for arg in 参数列表 {
-
-                self.局部变量表.push(arg);
-
-            }
-
-                let 已分配 = 1 + meta.参数数量 as usize;
-
-                for _ in 已分配..meta.局部变量数量 as usize {
-
-                    self.局部变量表.push(运行时值::空值());
-
-                }
-
-                self.指令指针 = meta.代码偏移 as usize;
-
-            } else {
-
-                eprintln!("[VM警告] 调用未定义的函数(索引{}), 返回空值", 函数索引);
-
-                self.写结果(&dest, 运行时值::空值());
-
-            }
-
-           }
-
+        }
     }
 
+    /// 进入用户函数帧：深度检查 → 压调用帧 → 建局部变量表槽 → 跳函数入口。
+    /// 参数已由调用方读好（保持「先读实参、再检查深度」的原有指令指针/异常位置语义）。
+    fn 进入用户函数帧(&mut self, func_idx: usize, dest: &操作数源, 参数: &[运行时值]) {
+        let 返回目标 = if let 操作数源::寄存器(idx) = dest { Some(*idx) } else { None };
+        // ── 失控递归防护：调用帧栈深度超上限抛「栈溢出」异常（可被 捕获 捕获）──
+        // 走 触发异常 标准入口（而非手动置位）：它同步写 base 线程局部载荷、
+        // 构造堆栈并置待处理，由主循环统一派发——手动置位会留下不一致的派发状态，
+        // 导致捕获后末尾语句被重复执行（与编译模式输出分叉）。
+        if self.调用帧栈.len() >= self.最大调用深度 {
+            self.触发异常("栈溢出", format!("函数调用递归深度超过上限({})，可能存在失控递归", self.最大调用深度));
+            return;
+        }
+        // 仅取标量元数据（避免每调用克隆自带 String/Vec 的函数元数据）
+        let (代码偏移, 参数数量, 局部变量数量) = {
+            let meta = &self.函数表[func_idx];
+            (meta.代码偏移 as usize, meta.参数数量 as usize, meta.局部变量数量 as usize)
+        };
+        let frame = 调用帧 {
+            返回地址: self.指令指针,
+            局部变量基址: self.局部变量基址,
+            操作数栈基址: self.操作数栈.len(),
+            返回目标寄存器: 返回目标,
+            调用者函数索引: self.当前函数索引,
+            调用者帧含句柄: self.当前帧含句柄,
+        };
+        self.调用帧栈.push(frame);
+        self.当前函数索引 = func_idx;
+        self.当前帧含句柄 = 参数.iter().any(|v| v.标签 == 标签_句柄);
+        self.局部变量基址 = self.局部变量表.len();
+        self.局部变量表.push(运行时值::空值());
+        // ── 统一架构：参数传递——运行时值直接入栈，GC自动管理引用 ──
+        self.局部变量表.extend_from_slice(参数);
+        let 已分配 = 1 + 参数数量;
+        if 已分配 < 局部变量数量 {
+            self.局部变量表.resize(self.局部变量表.len() + (局部变量数量 - 已分配), 运行时值::空值());
+        }
+        self.指令指针 = 代码偏移;
+    }
 
     // ============================================================
 
@@ -2964,17 +3168,21 @@ impl 虚拟机 {
 
         if let Some(索引) = 目标索引 {
 
-            let 元数据 = self.函数表[索引].clone();
+            let (代码偏移, 局部变量数量) = { let m = &self.函数表[索引]; (m.代码偏移 as usize, m.局部变量数量 as usize) };
 
-            let 帧 = 调用帧 { 返回地址: self.代码.len(), 局部变量基址: self.局部变量基址, 操作数栈基址: self.操作数栈.len(), 返回目标寄存器: None };
+            let 帧 = 调用帧 { 返回地址: self.代码.len(), 局部变量基址: self.局部变量基址, 操作数栈基址: self.操作数栈.len(), 返回目标寄存器: None, 调用者函数索引: self.当前函数索引, 调用者帧含句柄: self.当前帧含句柄 };
 
             self.调用帧栈.push(帧);
 
+            self.当前函数索引 = 索引;
+
+            self.当前帧含句柄 = false;
+
             self.局部变量基址 = self.局部变量表.len();
 
-            for _ in 0..元数据.局部变量数量 { self.局部变量表.push(运行时值::空值()); }
+            for _ in 0..局部变量数量 { self.局部变量表.push(运行时值::空值()); }
 
-            self.指令指针 = 元数据.代码偏移 as usize;
+            self.指令指针 = 代码偏移;
 
             self.执行();
 
@@ -3000,7 +3208,7 @@ impl 虚拟机 {
 
         }
 
-        let meta = self.函数表[索引].clone();
+        let (代码偏移, 局部变量数量) = { let m = &self.函数表[索引]; (m.代码偏移 as usize, m.局部变量数量 as usize) };
 
         // 重置为单函数执行态：清空调用帧与任务状态，直接定位函数入口
 
@@ -3015,7 +3223,12 @@ impl 虚拟机 {
             局部变量基址: 0,
             操作数栈基址: 0,
             返回目标寄存器: None,
+            调用者函数索引: usize::MAX,
+            调用者帧含句柄: false,
         });
+        self.当前函数索引 = 索引;
+
+        self.当前帧含句柄 = 参数.iter().any(|v| v.标签 == 标签_句柄);
 
         self.当前任务标识 = 0;
 
@@ -3033,7 +3246,7 @@ impl 虚拟机 {
 
         let 已分配 = 初始局部.len();
 
-        for _ in 已分配..meta.局部变量数量 as usize { 初始局部.push(运行时值::空值()); }
+        for _ in 已分配..局部变量数量 { 初始局部.push(运行时值::空值()); }
 
         self.局部变量表 = 初始局部;
 
@@ -3041,7 +3254,7 @@ impl 虚拟机 {
 
         self.操作数栈.clear();
 
-        self.指令指针 = meta.代码偏移 as usize;
+        self.指令指针 = 代码偏移;
 
         self.主返回值 = None;
 
@@ -3062,7 +3275,7 @@ impl 虚拟机 {
         if 索引 >= self.函数表.len() {
             return 拥有值::空值;
         }
-        let meta = self.函数表[索引].clone();
+        let (代码偏移, 局部变量数量) = { let m = &self.函数表[索引]; (m.代码偏移 as usize, m.局部变量数量 as usize) };
         // 本入口是任务/HTTP 处理器在后台线程上的「顶层」执行起点：先清除本线程残留的 base 异常状态。
         // 「待处理」标志是线程局部的，上一次执行若以未捕获异常结束，标志会留在线程上；
         // 各转发点只在「调用前待处理 == 0」时才把 base 异常转成虚拟机异常，
@@ -3076,14 +3289,16 @@ impl 虚拟机 {
         self.主程序批量等待 = None;
         self.主程序批量等待超时 = None;
         self.主程序活跃定时器标识 = None;
+        self.当前帧含句柄 = 参数.iter().any(|v| v.标签 == 标签_句柄);
         let mut 初始局部 = vec![运行时值::空值()];
         for p in 参数 { 初始局部.push(p); }
         let 已分配 = 初始局部.len();
-        for _ in 已分配..meta.局部变量数量 as usize { 初始局部.push(运行时值::空值()); }
+        for _ in 已分配..局部变量数量 { 初始局部.push(运行时值::空值()); }
         self.局部变量表 = 初始局部;
         self.局部变量基址 = 0;
+        self.当前函数索引 = 索引;
         self.操作数栈.clear();
-        self.指令指针 = meta.代码偏移 as usize;
+        self.指令指针 = 代码偏移;
         self.主返回拥有值 = None;
         // 任务不设步数上限：与编译模式一致（编译产物没有步数概念）。旧的 10 亿步上限会让
         // 常驻 worker / 服务循环在解释模式下运行一段时间后被强制终止，且异常被抑制、完全静默。
@@ -3306,6 +3521,7 @@ impl 虚拟机 {
         let 保存_栈 = self.操作数栈.clone();
 
         let 保存_帧栈 = self.调用帧栈.split_off(0);
+        let 保存_含句柄 = self.当前帧含句柄;
 
 
 
@@ -3329,6 +3545,8 @@ impl 虚拟机 {
 
             self.调用帧栈 = 保存_帧栈;
 
+            self.当前帧含句柄 = 保存_含句柄;
+
             return 运行时值::空值();
 
         };
@@ -3336,6 +3554,7 @@ impl 虚拟机 {
 
 
         self.局部变量表 = vec![运行时值::空值()]; // 保留位
+        self.当前帧含句柄 = 参数.iter().any(|v| v.标签 == 标签_句柄);
 
         for p in 参数 { self.局部变量表.push(p.clone()); }
 
@@ -3374,6 +3593,8 @@ impl 虚拟机 {
         self.操作数栈 = 保存_栈;
 
         self.调用帧栈 = 保存_帧栈;
+
+        self.当前帧含句柄 = 保存_含句柄;
 
 
 

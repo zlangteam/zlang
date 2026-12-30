@@ -70,6 +70,14 @@ impl 编译器 {
             签名.params.push(AbiParam::new(types::I64));
         } else if 名称 == "智语言_弹出调用帧" {
             // void：无参数、无返回值（默认空签名）
+        } else if 名称 == "智语言_进入函数帧" {
+            // 合并版：智语言_进入函数帧(函数名指针:*const u8, 函数名长度:i64, 位置指针:*const u8, 位置长度:i64) -> void
+            签名.params.push(AbiParam::new(types::I64));
+            签名.params.push(AbiParam::new(types::I64));
+            签名.params.push(AbiParam::new(types::I64));
+            签名.params.push(AbiParam::new(types::I64));
+        } else if 名称 == "智语言_离开函数帧" {
+            // void：无参数、无返回值（默认空签名）
         } else if 名称 == "智语言_设置异常位置" {
             // 设置异常统一位置：智语言_设置异常位置(路径指针:*const u8, 路径长度:i64) -> void
             签名.params.push(AbiParam::new(types::I64));
@@ -405,6 +413,39 @@ impl 编译器 {
         let 空指针 = 构建器.ins().iconst(types::I64, 0);
         let 空长度 = 构建器.ins().iconst(types::I64, 0);
         构建器.ins().call(调用, &[名指针, 名长度, 空指针, 空长度]);
+        Ok(())
+    }
+
+    /// 合并版 prologue：一次 C ABI 调用完成「递增调用深度（超限抛栈溢出）+ 压入异常调用栈」，
+    /// 并在其后注入异常检查（栈溢出需可被捕获）。调用栈项存数据段指针，压栈零分配。
+    pub(crate) fn 编译进入函数帧(
+        &mut self,
+        构建器: &mut FunctionBuilder,
+        模块: &mut ObjectModule,
+        函数名: &str,
+    ) -> Result<(), String> {
+        let 函数 = self.取异常函数(模块, "智语言_进入函数帧")?;
+        let 调用 = 模块.declare_func_in_func(函数, &mut 构建器.func);
+        let 数据名 = format!("调用帧名_{}_{}", 函数名, self.异常位置计数);
+        self.异常位置计数 += 1;
+        let 名指针 = self.嵌入字节(模块, 构建器, 函数名.as_bytes(), &数据名)?;
+        let 名长度 = 构建器.ins().iconst(types::I64, 函数名.len() as i64);
+        let 空指针 = 构建器.ins().iconst(types::I64, 0);
+        let 空长度 = 构建器.ins().iconst(types::I64, 0);
+        构建器.ins().call(调用, &[名指针, 名长度, 空指针, 空长度]);
+        self.注入异常检查(构建器, 模块)?;
+        Ok(())
+    }
+
+    /// 合并版 epilogue：一次 C ABI 调用完成「弹出异常调用栈 + 递减调用深度」。
+    pub(crate) fn 编译离开函数帧(
+        &mut self,
+        构建器: &mut FunctionBuilder,
+        模块: &mut ObjectModule,
+    ) -> Result<(), String> {
+        let 函数 = self.取异常函数(模块, "智语言_离开函数帧")?;
+        let 调用 = 模块.declare_func_in_func(函数, &mut 构建器.func);
+        构建器.ins().call(调用, &[]);
         Ok(())
     }
 

@@ -54,16 +54,19 @@ thread_local! {
     /// 当前未处理异常载荷（双模式共用）：异常错误() 读取源。
     static 当前异常: RefCell<Option<异常载荷>> = RefCell::new(None);
     /// 待处理标志：与“异常激活”等价，供 全局变量(0) 映射 / 编译器注入检查读取。
-    static 待处理: RefCell<bool> = RefCell::new(false);
+    /// 用 Cell<bool>（无借用计数/恐慌路径）降低每次异常检查读取成本。
+    static 待处理: Cell<bool> = Cell::new(false);
     /// 🆕 方案C2.1：待重抛标志——finally 尾是否须向外传播（前端 查询/复位/置位重抛标志 opcode 唯一载体）。
     ///   与「待处理」职责分离：待处理=真实异常待派发(编译器注入检查读它)，待重抛=finally 外传判定，
     ///   二者【不可合并】——合并使 finally 体内调用的注入检查误读重抛残留而误拦(X2 编译截断回归根因)。
     static 待重抛: Cell<bool> = Cell::new(false);
     /// 线程局部调用栈（编译模式 prologue/epilogue 维护）：用于构造 堆栈 字段。
-    static 调用栈: RefCell<Vec<(String, String)>> = RefCell::new(Vec::new());
+    /// 每项为 (函数名指针, 函数名长度, 位置指针, 位置长度)，指向产物只读数据段常驻字节 ⇒ 压栈零分配。
+    static 调用栈: RefCell<Vec<(*const u8, i64, *const u8, i64)>> = RefCell::new(Vec::new());
     /// 当前源码位置（异常统一位置）：由 智语言_设置异常位置 设置，
     /// 抛出函数消费后清空，杜绝跨 opcode 位置串台。编译模式专用。
-    static 当前源码位置: RefCell<Option<String>> = RefCell::new(None);
+    /// 存 (指针, 长度) 不复制字符串；指针指向编译产物只读数据段常驻字节（生命周期覆盖整个进程）。
+    static 当前源码位置: Cell<(*const u8, usize)> = Cell::new((std::ptr::null(), 0));
     /// 失控递归防护：调用深度计数器（编译模式 prologue 递增 / epilogue 递减）。
     /// 与解释模式 调用帧栈.len() 上限等价，两模常开、阈值分级策略一致。
     static 调用深度计数器: Cell<usize> = Cell::new(0);
@@ -132,7 +135,11 @@ fn 读文本(指针: *const u8, 长度: i64) -> String {
 fn 构造调用栈文本() -> String {
     调用栈.with(|s| {
         s.borrow().iter().rev().enumerate()
-            .map(|(i, (名, 位))| format!("  #{} {} ({})", i, 名, 位))
+            .map(|(i, &(名指针, 名长度, 位指针, 位长度))| {
+                let 名 = 读文本(名指针, 名长度);
+                let 位 = 读文本(位指针, 位长度);
+                format!("  #{} {} ({})", i, 名, 位)
+            })
             .collect::<Vec<_>>().join("\n")
     })
 }
@@ -140,26 +147,26 @@ fn 构造调用栈文本() -> String {
 /// 设置线程局部异常载荷并置 待处理 标志（内部统一入口）。
 fn 设置异常载荷(载荷: 异常载荷) {
     当前异常.with(|e| *e.borrow_mut() = Some(载荷));
-    待处理.with(|p| *p.borrow_mut() = true);
+    待处理.with(|p| p.set(true));
 }
 
 /// 消费（读取并清空）当前源码位置；未设置则返回空字符串。
 /// 抛出函数构造异常 位置 字段时调用，保证「读到即用即清」，杜绝位置串台。
 fn 消费当前源码位置() -> String {
-    当前源码位置.with(|p| p.borrow_mut().take()).unwrap_or_default()
+    let (指针, 长度) = 当前源码位置.with(|p| p.replace((std::ptr::null(), 0)));
+    读文本(指针, 长度 as i64)
 }
 
 /// 设置当前源码位置（异常统一位置）。
-/// 编译模式在会抛 opcode 前经此注入「路径:行:列」字符串（UTF-8 指针+长度），
+/// 编译模式在可能抛出的慢路径/调用前经此注入「路径:行:列」字符串（UTF-8 指针+长度），
 /// 随后的 智语言_抛出异常_值 / 智语言_抛出异常 消费它构造异常 位置 字段。
+/// 只存指针+长度不复制（零分配）；指针指向编译产物数据段常驻字节。
 #[export_name = "智语言_设置异常位置"]
 pub extern "C" fn 智语言_设置异常位置(指针: *const u8, 长度: usize) {
     if 指针.is_null() || 长度 == 0 {
         return;
     }
-    let 切片 = unsafe { std::slice::from_raw_parts(指针, 长度) };
-    let 文本 = String::from_utf8_lossy(切片).into_owned();
-    当前源码位置.with(|p| *p.borrow_mut() = Some(文本));
+    当前源码位置.with(|p| p.set((指针, 长度)));
 }
 
 /// 抛出异常（最小签名，堆栈由当前调用栈自动构造）：类型/描述。
@@ -201,21 +208,20 @@ pub extern "C" fn 智语言_抛出异常_完整(
 /// 返回 1 = 有异常待处理，0 = 无。
 #[export_name = "智语言_异常待处理"]
 pub extern "C" fn 智语言_异常待处理() -> i64 {
-    let v = 待处理.with(|p| if *p.borrow() { 1 } else { 0 });
-    v
+    待处理.with(|p| if p.get() { 1 } else { 0 })
 }
 
 /// 仅清除“待处理”标志，保留异常载荷（catch 块入口调用，供 异常错误() 读取详情）。
 #[export_name = "智语言_清除待处理"]
 pub extern "C" fn 智语言_清除待处理() {
-    待处理.with(|p| *p.borrow_mut() = false);
+    待处理.with(|p| p.set(false));
 }
 
 /// 清除当前待处理异常（彻底清除载荷与标志：函数正常返回、或完全处理后调用）。
 #[export_name = "智语言_清除当前异常"]
 pub extern "C" fn 智语言_清除当前异常() {
     当前异常.with(|e| *e.borrow_mut() = None);
-    待处理.with(|p| *p.borrow_mut() = false);
+    待处理.with(|p| p.set(false));
 }
 
 // ── ★ 2026-10-02（**F28 修复**）：顶层未捕获异常标志（**双模式统一**的退出码依据）──
@@ -279,14 +285,38 @@ pub fn 取当前异常() -> Option<异常载荷> {
 
 #[export_name = "智语言_压入调用帧"]
 pub extern "C" fn 智语言_压入调用帧(函数名: *const u8, 函数名长度: i64, 位置: *const u8, 位置长度: i64) {
-    let 名 = 读文本(函数名, 函数名长度);
-    let 位 = 读文本(位置, 位置长度);
-    调用栈.with(|s| s.borrow_mut().push((名, 位)));
+    调用栈.with(|s| s.borrow_mut().push((函数名, 函数名长度, 位置, 位置长度)));
 }
 
 #[export_name = "智语言_弹出调用帧"]
 pub extern "C" fn 智语言_弹出调用帧() {
     调用栈.with(|s| { s.borrow_mut().pop(); });
+}
+
+/// 编译模式函数入口合并调用：递增调用深度 + 压入调用栈（零分配）。
+/// 语义等价于旧的 `智语言_递增调用深度` 后 `智语言_压入调用帧` 两次调用，但只跨一次 C ABI 边界；
+/// 栈溢出时同样置异常载荷（位置由调用前 `智语言_设置异常位置` 提供），由随后注入检查派发。
+#[export_name = "智语言_进入函数帧"]
+pub extern "C" fn 智语言_进入函数帧(函数名: *const u8, 函数名长度: i64, 位置: *const u8, 位置长度: i64) {
+    let 深度 = 调用深度计数器.with(|c| {
+        let v = c.get() + 1;
+        c.set(v);
+        v
+    });
+    调用栈.with(|s| s.borrow_mut().push((函数名, 函数名长度, 位置, 位置长度)));
+    let 上限 = 当前调用深度上限.with(|c| c.get());
+    if 深度 > 上限 {
+        let t = 栈溢出类型文本.as_bytes();
+        let d = format!("函数调用递归深度超过上限({})，可能存在失控递归", 上限);
+        智语言_抛出异常(t.as_ptr(), t.len() as i64, d.as_ptr(), d.len() as i64);
+    }
+}
+
+/// 编译模式函数出口合并调用：弹出调用栈 + 递减调用深度（与 `智语言_进入函数帧` 配对）。
+#[export_name = "智语言_离开函数帧"]
+pub extern "C" fn 智语言_离开函数帧() {
+    调用栈.with(|s| { s.borrow_mut().pop(); });
+    调用深度计数器.with(|c| c.set(c.get().saturating_sub(1)));
 }
 
 // ── 运行时异常处理器栈（编译模式派发，与解释器 异常处理栈 对齐）──
@@ -368,7 +398,7 @@ pub extern "C" fn 智语言_打包当前异常(输出: *mut 拥有值) {
         位置: String::new(),
         堆栈: String::new(),
     });
-    待处理.with(|p| *p.borrow_mut() = false);
+    待处理.with(|p| p.set(false));
     if !输出.is_null() {
         unsafe { *输出 = 拥有值::异常(载荷.类型, 载荷.描述); }
     }
@@ -447,7 +477,7 @@ pub fn 智语言_构造异常错误自消息(消息: &str) -> 运行时值 {
 /// 编译模式经 系统调用(81) 内部调用。
 #[export_name = "智语言_重新抛出"]
 pub extern "C" fn 智语言_重新抛出() {
-    待处理.with(|p| *p.borrow_mut() = true);
+    待处理.with(|p| p.set(true));
 }
 
 /// 🆕 方案C2.1：查询「待重抛」标志（finally 尾是否须外传）。1=传播，0=续延。

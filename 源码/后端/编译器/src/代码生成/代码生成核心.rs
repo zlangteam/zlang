@@ -151,6 +151,8 @@ pub struct 编译器 {
     pub 静态整数特化: bool,
     /// 当前函数中由静态类型与已翻译指令可证实一定为整数标签的局部变量索引。
     pub 静态已知整数: HashSet<usize>,
+    /// 异常位置文本 → (只读数据段 DataId, 字节长度)：按位置内容去重嵌入，避免每条可抛指令重复嵌入。
+    pub 异常位置表: HashMap<String, (DataId, i64)>,
 }
 
 impl 编译器 {
@@ -209,6 +211,7 @@ impl 编译器 {
             缓冲槽游标: 0,
             静态整数特化: false,
             静态已知整数: HashSet::new(),
+            异常位置表: HashMap::new(),
         }
     }
 
@@ -217,9 +220,26 @@ impl 编译器 {
     }
 
     pub fn 编译模块(&mut self, 底层表示模块: &底层表示模块) -> Result<PathBuf, String> {
+        self.异常位置表.clear();
         let triple = Triple::host();
         let mut flag_builder = settings::builder();
-        flag_builder.set("opt_level", "none").unwrap();
+        let 模块指令数: usize = 底层表示模块
+            .函数列表
+            .iter()
+            .map(|f| f.基本块列表.iter().map(|b| b.指令列表.len()).sum::<usize>())
+            .sum();
+        // 优化级别：常规程序启用 Cranelift 优化（常量折叠/死代码消除/公共子表达式/更好寄存器分配），
+        // 编译产物运行更快。阈值依据实测（2026-12-30）：
+        //   · 4000 行单函数 = 15239 指令 → speed 构建 7.2s（收益大，保留 speed）；
+        //   · 12000 行单函数 = 45639 指令 → 无论 none/speed 均约 100s+（超大单函数耗时来自
+        //     Cranelift define_function/lowering 本身，非 opt_level 可救 ⇒ 超阈值回退 none 以省掉
+        //     speed 的额外优化开销，语义不变）。
+        flag_builder
+            .set(
+                "opt_level",
+                if 模块指令数 > 20000 { "none" } else { "speed" },
+            )
+            .unwrap();
         // IR 校验器（enable_verifier）只做 IR 合法性诊断，不改变生成代码的语义，
         // 但在 Cranelift 中对超大函数呈超线性开销（实测 8000 行单函数 define_function 18.8s → 3.6s）。
         // 与常见编译器一致：默认关闭；单元测试（cfg!(test)）与显式环境变量 智语言_校验IR=1

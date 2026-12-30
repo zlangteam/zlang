@@ -23,6 +23,38 @@ use crate::代码生成::编译器;
 
 
 
+/// 由各指令臂自行负责「慢路径设置异常位置 + 注入异常检查」的 opcode 白名单。
+/// 这些 opcode 在指令臂内生成运行时标签守卫的原生快路径（不抛异常，故不设位置不注入检查），
+/// 只有慢路径（类型不匹配/溢出/除零/非整数等）才设置异常位置、调用 base 并注入检查。
+/// 契约：该集合是 `操作码可抛` 的子集（见本文件测试 `由指令臂处理异常集合为可抛子集`）。
+pub(crate) fn 由指令臂处理异常(码: &操作码) -> bool {
+    matches!(
+        码,
+        操作码::加法 | 操作码::减法 | 操作码::乘法 | 操作码::除法
+            | 操作码::整除 | 操作码::取余 | 操作码::取负
+            | 操作码::等于 | 操作码::不等于
+            | 操作码::小于 | 操作码::大于 | 操作码::小于等于 | 操作码::大于等于
+            | 操作码::位与 | 操作码::位或 | 操作码::异或 | 操作码::位非 | 操作码::左移 | 操作码::右移
+            | 操作码::逻辑与 | 操作码::逻辑或 | 操作码::逻辑非
+    )
+}
+
+#[derive(Clone, Copy)]
+enum 数值算术种类 {
+    加法,
+    减法,
+    乘法,
+}
+
+#[derive(Clone, Copy)]
+enum 二元整数位种类 {
+    位与,
+    位或,
+    异或,
+    左移,
+    右移,
+}
+
 impl 编译器 {
     /// 静态已知整数特化的保守启用条件：
     ///   · 单基本块、终止于返回（无控制流合并/循环回边）；
@@ -63,8 +95,8 @@ impl 编译器 {
             && 右.map(|o| self.操作数静态整数(o)).unwrap_or(false)
     }
 
-    /// 静态已知两侧均为整数标签时的短路径：直接调 base C ABI 智语言_整数算术，
-    /// 不生成运行时快/慢双路径分支，也不为冷路径分配缓冲栈槽。
+    /// 静态已知两侧均为整数标签时的短路径：原生整数溢出指令；无溢出直接产出结果，
+    /// 溢出时回退 base C ABI `智语言_整数算术`（单一真相，base 改溢出语义时自动跟随）。
     fn 发射静态整数算术(
         &mut self,
         构建器: &mut FunctionBuilder,
@@ -75,10 +107,529 @@ impl 编译器 {
         let 左载荷 = self.操作数转值(构建器, &指令.操作数1)?;
         let 右操作数 = 指令.操作数2.as_ref().unwrap_or(&操作数::无);
         let 右载荷 = self.操作数转值(构建器, 右操作数)?;
-        let 结果载荷 = self.整数算术快速(构建器, 模块, 堆操作索引, 左载荷, 右载荷)?;
+        let (结果值, 溢出) = match 堆操作索引 {
+            base::堆操作::堆_加法 => 构建器.ins().sadd_overflow(左载荷, 右载荷),
+            base::堆操作::堆_减法 => 构建器.ins().ssub_overflow(左载荷, 右载荷),
+            _ => 构建器.ins().smul_overflow(左载荷, 右载荷),
+        };
+        let 溢出了 = 构建器.ins().icmp_imm(cranelift_codegen::ir::condcodes::IntCC::NotEqual, 溢出, 0);
+        let 慢块 = 构建器.create_block();
+        let 合并块 = 构建器.create_block();
+        构建器.append_block_param(合并块, types::I64);
+        构建器.ins().brif(溢出了, 慢块, &[], 合并块, &[结果值]);
+        构建器.switch_to_block(慢块);
+        self.发射设置异常位置(构建器, 模块)?;
+        let 慢结果 = self.整数算术快速(构建器, 模块, 堆操作索引, 左载荷, 右载荷)?;
+        self.注入异常检查(构建器, 模块)?;
+        构建器.ins().jump(合并块, &[慢结果]);
+        构建器.switch_to_block(合并块);
+        let 结果载荷 = 构建器.block_params(合并块)[0];
         let 整数标签 = 构建器.ins().iconst(types::I64, 标签_整数 as i64);
         self.存储值对(构建器, &指令.结果, 整数标签, 结果载荷);
         self.记录局部整数状态(&指令.结果, true);
+        Ok(())
+    }
+
+    /// 发射 `智语言_设置异常位置(指针, 长度)`：异常位置文本按内容去重后嵌入只读数据段，
+    /// 运行时只存 (指针, 长度) 不复制字符串（零分配）。仅在慢路径/可抛调用前调用。
+    fn 发射设置异常位置(
+        &mut self,
+        构建器: &mut FunctionBuilder,
+        模块: &mut ObjectModule,
+    ) -> Result<(), String> {
+        let Some(位置文本) = self.当前异常位置文本.clone() else { return Ok(()); };
+        if 位置文本.is_empty() { return Ok(()); }
+        let (数据标识, 长度) = if let Some((标识, 长度)) = self.异常位置表.get(&位置文本).copied() {
+            (标识, 长度)
+        } else {
+            let 数据名 = format!("智语言异常位置_{}", self.异常位置计数);
+            self.异常位置计数 += 1;
+            let mut 描述 = DataDescription::new();
+            描述.set_align(8);
+            描述.define(位置文本.as_bytes().to_vec().into_boxed_slice());
+            let 标识 = 模块
+                .declare_data(&数据名, Linkage::Local, false, false)
+                .map_err(|e| format!("声明异常位置数据 {} 失败: {}", 数据名, e))?;
+            模块
+                .define_data(标识, &描述)
+                .map_err(|e| format!("定义异常位置数据 {} 失败: {}", 数据名, e))?;
+            let 长度 = 位置文本.len() as i64;
+            self.异常位置表.insert(位置文本.clone(), (标识, 长度));
+            (标识, 长度)
+        };
+        let 全局值 = 模块.declare_data_in_func(数据标识, &mut 构建器.func);
+        let 指针 = 构建器.ins().global_value(types::I64, 全局值);
+        let 长度值 = 构建器.ins().iconst(types::I64, 长度);
+        let 设置函数 = self.取异常函数(模块, "智语言_设置异常位置")?;
+        let 调用 = 模块.declare_func_in_func(设置函数, &mut 构建器.func);
+        构建器.ins().call(调用, &[指针, 长度值]);
+        Ok(())
+    }
+
+    /// 发射一次慢路径动态堆操作：设置异常位置 → 调 base `智语言_堆操作` 写回结果 → 注入异常检查。
+    fn 发射慢路径堆操作(
+        &mut self,
+        构建器: &mut FunctionBuilder,
+        模块: &mut ObjectModule,
+        指令: &三地址码,
+        堆操作索引: usize,
+    ) -> Result<(), String> {
+        self.发射设置异常位置(构建器, 模块)?;
+        self.编译堆操作(构建器, 模块, 指令, 堆操作索引)?;
+        self.注入异常检查(构建器, 模块)?;
+        Ok(())
+    }
+
+    /// 加法/减法/乘法：整数标签守卫的原生快路径（溢出检测，溢出回退 base 统一真相）；
+    /// 非整数或溢出走慢路径（设置异常位置 + 运行时堆操作 + 注入异常检查）。
+    fn 发射整数算术快慢路径(
+        &mut self,
+        构建器: &mut FunctionBuilder,
+        模块: &mut ObjectModule,
+        指令: &三地址码,
+        种类: 数值算术种类,
+    ) -> Result<(), String> {
+        use cranelift_codegen::ir::condcodes::IntCC;
+        let (左标签, 左载荷) = self.取操作数标签与值_含字符串(构建器, 模块, &指令.操作数1)?;
+        let (右标签, 右载荷) = self.取操作数标签与值_含字符串(
+            构建器,
+            模块,
+            指令.操作数2.as_ref().unwrap_or(&操作数::无),
+        )?;
+        let 标签_整数值 = 构建器.ins().iconst(types::I64, 标签_整数 as i64);
+        let 左是整数 = 构建器.ins().icmp(IntCC::Equal, 左标签, 标签_整数值);
+        let 右是整数 = 构建器.ins().icmp(IntCC::Equal, 右标签, 标签_整数值);
+        let 均整数 = 构建器.ins().band(左是整数, 右是整数);
+
+        let 快速块 = 构建器.create_block();
+        let 无溢出块 = 构建器.create_block();
+        let 运行时块 = 构建器.create_block();
+        let 合并块 = 构建器.create_block();
+        构建器.ins().brif(均整数, 快速块, &[], 运行时块, &[]);
+
+        // 快速路径：整数标签 + 原生溢出指令；溢出时回退 base 统一真相（当前 wrapping 语义不变）
+        构建器.switch_to_block(快速块);
+        let (结果值, 溢出) = match 种类 {
+            数值算术种类::加法 => 构建器.ins().sadd_overflow(左载荷, 右载荷),
+            数值算术种类::减法 => 构建器.ins().ssub_overflow(左载荷, 右载荷),
+            数值算术种类::乘法 => 构建器.ins().smul_overflow(左载荷, 右载荷),
+        };
+        let 溢出了 = 构建器.ins().icmp_imm(IntCC::NotEqual, 溢出, 0);
+        构建器.ins().brif(溢出了, 运行时块, &[], 无溢出块, &[]);
+        构建器.switch_to_block(无溢出块);
+        self.存储值对(构建器, &指令.结果, 标签_整数值, 结果值);
+        构建器.ins().jump(合并块, &[]);
+
+        // 慢路径：非整数标签 / 整数溢出 → 运行时统一实现
+        构建器.switch_to_block(运行时块);
+        self.发射设置异常位置(构建器, 模块)?;
+        let (运行标签, 运行载荷) = match 种类 {
+            数值算术种类::加法 => self.运行时加法(构建器, 模块, 左标签, 左载荷, 右标签, 右载荷)?,
+            数值算术种类::减法 => self.运行时减法(构建器, 模块, 左标签, 左载荷, 右标签, 右载荷)?,
+            数值算术种类::乘法 => self.运行时乘法(构建器, 模块, 左标签, 左载荷, 右标签, 右载荷)?,
+        };
+        self.存储值对(构建器, &指令.结果, 运行标签, 运行载荷);
+        self.注入异常检查(构建器, 模块)?;
+        构建器.ins().jump(合并块, &[]);
+
+        构建器.switch_to_block(合并块);
+        self.记录局部整数状态(&指令.结果, false);
+        Ok(())
+    }
+
+    /// 除法（整数/小数任意数值标签组合）：两侧均为数值标签且除数非零时原生 f64 除法
+    /// （结果恒为 小数，与 base `堆_除法` 的 `as f64` / `fdiv` 逐位一致）；非数值或除数为零
+    /// （含 -0.0，f64 比较 0.0 为相等）走慢路径 base 统一实现（抛「除零异常」/ 保持既有语义）。
+    fn 发射数值除法快慢路径(
+        &mut self,
+        构建器: &mut FunctionBuilder,
+        模块: &mut ObjectModule,
+        指令: &三地址码,
+    ) -> Result<(), String> {
+        use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
+        let (左标签, 左载荷) = self.取操作数标签与值_含字符串(构建器, 模块, &指令.操作数1)?;
+        let (右标签, 右载荷) = self.取操作数标签与值_含字符串(
+            构建器,
+            模块,
+            指令.操作数2.as_ref().unwrap_or(&操作数::无),
+        )?;
+        let 标签_整数值 = 构建器.ins().iconst(types::I64, 标签_整数 as i64);
+        let 标签_小数值 = 构建器.ins().iconst(types::I64, 标签_小数 as i64);
+        let 左是整数 = 构建器.ins().icmp(IntCC::Equal, 左标签, 标签_整数值);
+        let 左是小数 = 构建器.ins().icmp(IntCC::Equal, 左标签, 标签_小数值);
+        let 左是数值 = 构建器.ins().bor(左是整数, 左是小数);
+        let 右是整数 = 构建器.ins().icmp(IntCC::Equal, 右标签, 标签_整数值);
+        let 右是小数 = 构建器.ins().icmp(IntCC::Equal, 右标签, 标签_小数值);
+        let 右是数值 = 构建器.ins().bor(右是整数, 右是小数);
+        let 均数值 = 构建器.ins().band(左是数值, 右是数值);
+
+        // 双侧统一成 f64：整数经 fcvt_from_sint 转换，小数按位解释。
+        let 左整数小数 = 构建器.ins().fcvt_from_sint(types::F64, 左载荷);
+        let 左按位小数 = 构建器.ins().bitcast(types::F64, MemFlags::new(), 左载荷);
+        let 左小数值 = 构建器.ins().select(左是整数, 左整数小数, 左按位小数);
+        let 右整数小数 = 构建器.ins().fcvt_from_sint(types::F64, 右载荷);
+        let 右按位小数 = 构建器.ins().bitcast(types::F64, MemFlags::new(), 右载荷);
+        let 右小数值 = 构建器.ins().select(右是整数, 右整数小数, 右按位小数);
+        let 零小数 = 构建器.ins().f64const(0.0);
+        let 除数非零 = 构建器.ins().fcmp(FloatCC::NotEqual, 右小数值, 零小数);
+        let 可快 = 构建器.ins().band(均数值, 除数非零);
+
+        let 快块 = 构建器.create_block();
+        let 慢块 = 构建器.create_block();
+        let 合并块 = 构建器.create_block();
+        构建器.ins().brif(可快, 快块, &[], 慢块, &[]);
+
+        构建器.switch_to_block(快块);
+        let 商 = 构建器.ins().fdiv(左小数值, 右小数值);
+        let 商位 = 构建器.ins().bitcast(types::I64, MemFlags::new(), 商);
+        self.存储值对(构建器, &指令.结果, 标签_小数值, 商位);
+        构建器.ins().jump(合并块, &[]);
+
+        构建器.switch_to_block(慢块);
+        self.发射设置异常位置(构建器, 模块)?;
+        let (运行标签, 运行载荷) = self.运行时除法(构建器, 模块, 左标签, 左载荷, 右标签, 右载荷)?;
+        self.存储值对(构建器, &指令.结果, 运行标签, 运行载荷);
+        self.注入异常检查(构建器, 模块)?;
+        构建器.ins().jump(合并块, &[]);
+
+        构建器.switch_to_block(合并块);
+        // 除法结果恒为 小数：修正 当前局部变量表，避免下游混合运算把 f64 位模式当整数传入运行时。
+        self.记录结果类型(&指令.结果, frontend::底层表示::类型定义::底层表示类型::小数64);
+        Ok(())
+    }
+
+    /// 数值比较（等于/不等于/小于/大于/小于等于/大于等于）：整数对/小数对原生比较（结果 逻辑 0/1，
+    /// 满足双模铁律 `uextend(I64)` 后入槽），其余类型/混合标签走慢路径 base 深度比较。
+    fn 发射数值比较快慢路径(
+        &mut self,
+        构建器: &mut FunctionBuilder,
+        模块: &mut ObjectModule,
+        指令: &三地址码,
+        整数比较: cranelift_codegen::ir::condcodes::IntCC,
+        小数比较: cranelift_codegen::ir::condcodes::FloatCC,
+        慢堆操作: usize,
+    ) -> Result<(), String> {
+        use cranelift_codegen::ir::condcodes::IntCC;
+        let (左标签, 左载荷) = self.取操作数标签与值_含字符串(构建器, 模块, &指令.操作数1)?;
+        let (右标签, 右载荷) = self.取操作数标签与值_含字符串(
+            构建器,
+            模块,
+            指令.操作数2.as_ref().unwrap_or(&操作数::无),
+        )?;
+        let 标签_整数值 = 构建器.ins().iconst(types::I64, 标签_整数 as i64);
+        let 标签_小数值 = 构建器.ins().iconst(types::I64, 标签_小数 as i64);
+        let 标签_逻辑值 = 构建器.ins().iconst(types::I64, 标签_逻辑 as i64);
+        let 左是整数 = 构建器.ins().icmp(IntCC::Equal, 左标签, 标签_整数值);
+        let 右是整数 = 构建器.ins().icmp(IntCC::Equal, 右标签, 标签_整数值);
+        let 双整数 = 构建器.ins().band(左是整数, 右是整数);
+        let 左是小数 = 构建器.ins().icmp(IntCC::Equal, 左标签, 标签_小数值);
+        let 右是小数 = 构建器.ins().icmp(IntCC::Equal, 右标签, 标签_小数值);
+        let 双小数 = 构建器.ins().band(左是小数, 右是小数);
+
+        let 快整数块 = 构建器.create_block();
+        let 判小数块 = 构建器.create_block();
+        let 快小数块 = 构建器.create_block();
+        let 慢块 = 构建器.create_block();
+        let 合并块 = 构建器.create_block();
+        构建器.ins().brif(双整数, 快整数块, &[], 判小数块, &[]);
+        构建器.switch_to_block(判小数块);
+        构建器.ins().brif(双小数, 快小数块, &[], 慢块, &[]);
+
+        构建器.switch_to_block(快整数块);
+        let 整结果 = 构建器.ins().icmp(整数比较, 左载荷, 右载荷);
+        let 整值 = 构建器.ins().uextend(types::I64, 整结果);
+        self.存储值对(构建器, &指令.结果, 标签_逻辑值, 整值);
+        构建器.ins().jump(合并块, &[]);
+
+        构建器.switch_to_block(快小数块);
+        let 左小数值 = 构建器.ins().bitcast(types::F64, MemFlags::new(), 左载荷);
+        let 右小数值 = 构建器.ins().bitcast(types::F64, MemFlags::new(), 右载荷);
+        let 小结果 = 构建器.ins().fcmp(小数比较, 左小数值, 右小数值);
+        let 小值 = 构建器.ins().uextend(types::I64, 小结果);
+        self.存储值对(构建器, &指令.结果, 标签_逻辑值, 小值);
+        构建器.ins().jump(合并块, &[]);
+
+        构建器.switch_to_block(慢块);
+        self.发射慢路径堆操作(构建器, 模块, 指令, 慢堆操作)?;
+        构建器.ins().jump(合并块, &[]);
+
+        构建器.switch_to_block(合并块);
+        Ok(())
+    }
+
+    /// 整数位运算快路径（标签均为整数时原生；否则慢路径 base 抛类型错误）。
+    fn 发射整数位运算快慢路径(
+        &mut self,
+        构建器: &mut FunctionBuilder,
+        模块: &mut ObjectModule,
+        指令: &三地址码,
+        种类: 二元整数位种类,
+        慢堆操作: usize,
+    ) -> Result<(), String> {
+        use cranelift_codegen::ir::condcodes::IntCC;
+        let (左标签, 左载荷) = self.取操作数标签与值_含字符串(构建器, 模块, &指令.操作数1)?;
+        let (右标签, 右载荷) = self.取操作数标签与值_含字符串(
+            构建器,
+            模块,
+            指令.操作数2.as_ref().unwrap_or(&操作数::无),
+        )?;
+        let 标签_整数值 = 构建器.ins().iconst(types::I64, 标签_整数 as i64);
+        let 左是整数 = 构建器.ins().icmp(IntCC::Equal, 左标签, 标签_整数值);
+        let 右是整数 = 构建器.ins().icmp(IntCC::Equal, 右标签, 标签_整数值);
+        let 均整数 = 构建器.ins().band(左是整数, 右是整数);
+        let 快速块 = 构建器.create_block();
+        let 慢块 = 构建器.create_block();
+        let 合并块 = 构建器.create_block();
+        构建器.ins().brif(均整数, 快速块, &[], 慢块, &[]);
+
+        构建器.switch_to_block(快速块);
+        let 结果 = match 种类 {
+            二元整数位种类::位与 => 构建器.ins().band(左载荷, 右载荷),
+            二元整数位种类::位或 => 构建器.ins().bor(左载荷, 右载荷),
+            二元整数位种类::异或 => 构建器.ins().bxor(左载荷, 右载荷),
+            二元整数位种类::左移 => {
+                let 位移量 = 构建器.ins().band_imm(右载荷, 63);
+                构建器.ins().ishl(左载荷, 位移量)
+            }
+            二元整数位种类::右移 => {
+                let 位移量 = 构建器.ins().band_imm(右载荷, 63);
+                构建器.ins().sshr(左载荷, 位移量)
+            }
+        };
+        self.存储值对(构建器, &指令.结果, 标签_整数值, 结果);
+        构建器.ins().jump(合并块, &[]);
+
+        构建器.switch_to_block(慢块);
+        self.发射慢路径堆操作(构建器, 模块, 指令, 慢堆操作)?;
+        构建器.ins().jump(合并块, &[]);
+
+        构建器.switch_to_block(合并块);
+        Ok(())
+    }
+
+    /// 逻辑运算（与/或/非）：与 base `真值` 逐位等价的原生实现
+    /// （真值 = 标签为 逻辑 或 整数 且 整数载荷 != 0；其余标签为假），不产生异常。
+    fn 发射逻辑运算原生(
+        &mut self,
+        构建器: &mut FunctionBuilder,
+        模块: &mut ObjectModule,
+        指令: &三地址码,
+        一元: bool,
+        是或: bool,
+    ) -> Result<(), String> {
+        use cranelift_codegen::ir::condcodes::IntCC;
+        let (左标签, 左载荷) = self.取操作数标签与值_含字符串(构建器, 模块, &指令.操作数1)?;
+        let 标签_逻辑值 = 构建器.ins().iconst(types::I64, 标签_逻辑 as i64);
+        let 标签_整数值 = 构建器.ins().iconst(types::I64, 标签_整数 as i64);
+        let 左是逻辑 = 构建器.ins().icmp(IntCC::Equal, 左标签, 标签_逻辑值);
+        let 左是整数 = 构建器.ins().icmp(IntCC::Equal, 左标签, 标签_整数值);
+        let 左是数值标签 = 构建器.ins().bor(左是逻辑, 左是整数);
+        let 左非零 = 构建器.ins().icmp_imm(IntCC::NotEqual, 左载荷, 0);
+        let 左真值 = 构建器.ins().band(左是数值标签, 左非零);
+        let 结果 = if 一元 {
+            构建器.ins().bxor_imm(左真值, 1)
+        } else {
+            let (右标签, 右载荷) = self.取操作数标签与值_含字符串(
+                构建器,
+                模块,
+                指令.操作数2.as_ref().unwrap_or(&操作数::无),
+            )?;
+            let 右是逻辑 = 构建器.ins().icmp(IntCC::Equal, 右标签, 标签_逻辑值);
+            let 右是整数 = 构建器.ins().icmp(IntCC::Equal, 右标签, 标签_整数值);
+            let 右是数值标签 = 构建器.ins().bor(右是逻辑, 右是整数);
+            let 右非零 = 构建器.ins().icmp_imm(IntCC::NotEqual, 右载荷, 0);
+            let 右真值 = 构建器.ins().band(右是数值标签, 右非零);
+            if 是或 {
+                构建器.ins().bor(左真值, 右真值)
+            } else {
+                构建器.ins().band(左真值, 右真值)
+            }
+        };
+        let 值 = 构建器.ins().uextend(types::I64, 结果);
+        self.存储值对(构建器, &指令.结果, 标签_逻辑值, 值);
+        Ok(())
+    }
+
+    /// 整除（`%%`）：整数标签原生快路径（除零与 i64::MIN %% -1 走慢路径，其余 sdiv/srem + floor 修正）；
+    /// 非整数/除零/边界走慢路径（设置位置 → base 抛除零异常或小数 floor → 注入异常检查）。
+    fn 发射整数整除快慢路径(
+        &mut self,
+        构建器: &mut FunctionBuilder,
+        模块: &mut ObjectModule,
+        指令: &三地址码,
+    ) -> Result<(), String> {
+        use cranelift_codegen::ir::condcodes::IntCC;
+        let (左标签, 左载荷) = self.取操作数标签与值_含字符串(构建器, 模块, &指令.操作数1)?;
+        let (右标签, 右载荷) = self.取操作数标签与值_含字符串(
+            构建器,
+            模块,
+            指令.操作数2.as_ref().unwrap_or(&操作数::无),
+        )?;
+        let 标签_整数值 = 构建器.ins().iconst(types::I64, 标签_整数 as i64);
+        let 左是整数 = 构建器.ins().icmp(IntCC::Equal, 左标签, 标签_整数值);
+        let 右是整数 = 构建器.ins().icmp(IntCC::Equal, 右标签, 标签_整数值);
+        let 均整数 = 构建器.ins().band(左是整数, 右是整数);
+        let 快块 = 构建器.create_block();
+        let 非零块 = 构建器.create_block();
+        let 计算块 = 构建器.create_block();
+        let 慢块 = 构建器.create_block();
+        let 合并块 = 构建器.create_block();
+        构建器.ins().brif(均整数, 快块, &[], 慢块, &[]);
+
+        构建器.switch_to_block(快块);
+        let 除零 = 构建器.ins().icmp_imm(IntCC::Equal, 右载荷, 0);
+        构建器.ins().brif(除零, 慢块, &[], 非零块, &[]);
+        构建器.switch_to_block(非零块);
+        let 最小值 = 构建器.ins().iconst(types::I64, i64::MIN);
+        let 负一 = 构建器.ins().iconst(types::I64, -1);
+        let 左是边界 = 构建器.ins().icmp(IntCC::Equal, 左载荷, 最小值);
+        let 右是边界 = 构建器.ins().icmp(IntCC::Equal, 右载荷, 负一);
+        let 边界 = 构建器.ins().band(左是边界, 右是边界);
+        构建器.ins().brif(边界, 慢块, &[], 计算块, &[]);
+        构建器.switch_to_block(计算块);
+        let 商 = 构建器.ins().sdiv(左载荷, 右载荷);
+        let 余 = 构建器.ins().srem(左载荷, 右载荷);
+        let 余非零 = 构建器.ins().icmp_imm(IntCC::NotEqual, 余, 0);
+        let 余负 = 构建器.ins().icmp_imm(IntCC::SignedLessThan, 余, 0);
+        let 除负 = 构建器.ins().icmp_imm(IntCC::SignedLessThan, 右载荷, 0);
+        let 异号 = 构建器.ins().bxor(余负, 除负);
+        let 需减一 = 构建器.ins().band(余非零, 异号);
+        let 商减一 = 构建器.ins().iadd_imm(商, -1);
+        let 商结果 = 构建器.ins().select(需减一, 商减一, 商);
+        self.存储值对(构建器, &指令.结果, 标签_整数值, 商结果);
+        构建器.ins().jump(合并块, &[]);
+
+        构建器.switch_to_block(慢块);
+        self.发射设置异常位置(构建器, 模块)?;
+        let (运行标签, 运行载荷) = self.运行时整除(构建器, 模块, 左标签, 左载荷, 右标签, 右载荷)?;
+        self.存储值对(构建器, &指令.结果, 运行标签, 运行载荷);
+        self.注入异常检查(构建器, 模块)?;
+        构建器.ins().jump(合并块, &[]);
+
+        构建器.switch_to_block(合并块);
+        self.记录结果类型(&指令.结果, frontend::底层表示::类型定义::底层表示类型::整数64);
+        Ok(())
+    }
+
+    /// 取余（`%`）：整数标签原生快路径（欧几里得非负余数；除零与 MIN%-1 走慢路径），
+    /// 其余走慢路径 base（小数 rem_euclid / 除零异常）。
+    fn 发射整数取余快慢路径(
+        &mut self,
+        构建器: &mut FunctionBuilder,
+        模块: &mut ObjectModule,
+        指令: &三地址码,
+    ) -> Result<(), String> {
+        use cranelift_codegen::ir::condcodes::IntCC;
+        let (左标签, 左载荷) = self.取操作数标签与值_含字符串(构建器, 模块, &指令.操作数1)?;
+        let (右标签, 右载荷) = self.取操作数标签与值_含字符串(
+            构建器,
+            模块,
+            指令.操作数2.as_ref().unwrap_or(&操作数::无),
+        )?;
+        let 标签_整数值 = 构建器.ins().iconst(types::I64, 标签_整数 as i64);
+        let 左是整数 = 构建器.ins().icmp(IntCC::Equal, 左标签, 标签_整数值);
+        let 右是整数 = 构建器.ins().icmp(IntCC::Equal, 右标签, 标签_整数值);
+        let 均整数 = 构建器.ins().band(左是整数, 右是整数);
+        let 快块 = 构建器.create_block();
+        let 非零块 = 构建器.create_block();
+        let 计算块 = 构建器.create_block();
+        let 慢块 = 构建器.create_block();
+        let 合并块 = 构建器.create_block();
+        构建器.ins().brif(均整数, 快块, &[], 慢块, &[]);
+
+        构建器.switch_to_block(快块);
+        let 除零 = 构建器.ins().icmp_imm(IntCC::Equal, 右载荷, 0);
+        构建器.ins().brif(除零, 慢块, &[], 非零块, &[]);
+        构建器.switch_to_block(非零块);
+        let 最小值 = 构建器.ins().iconst(types::I64, i64::MIN);
+        let 负一 = 构建器.ins().iconst(types::I64, -1);
+        let 左是边界 = 构建器.ins().icmp(IntCC::Equal, 左载荷, 最小值);
+        let 右是边界 = 构建器.ins().icmp(IntCC::Equal, 右载荷, 负一);
+        let 边界 = 构建器.ins().band(左是边界, 右是边界);
+        构建器.ins().brif(边界, 慢块, &[], 计算块, &[]);
+        构建器.switch_to_block(计算块);
+        let 余 = 构建器.ins().srem(左载荷, 右载荷);
+        let 余负 = 构建器.ins().icmp_imm(IntCC::SignedLessThan, 余, 0);
+        let 除负 = 构建器.ins().icmp_imm(IntCC::SignedLessThan, 右载荷, 0);
+        let 除取反 = 构建器.ins().ineg(右载荷);
+        let 除绝对值 = 构建器.ins().select(除负, 除取反, 右载荷);
+        let 余加绝对值 = 构建器.ins().iadd(余, 除绝对值);
+        let 余结果 = 构建器.ins().select(余负, 余加绝对值, 余);
+        self.存储值对(构建器, &指令.结果, 标签_整数值, 余结果);
+        构建器.ins().jump(合并块, &[]);
+
+        构建器.switch_to_block(慢块);
+        self.发射慢路径堆操作(构建器, 模块, 指令, base::堆操作::堆_取余)?;
+        构建器.ins().jump(合并块, &[]);
+
+        构建器.switch_to_block(合并块);
+        // 取余结果类型跟随操作数：任一操作数为小数→小数64，否则→整数64。
+        let 左是否小数 = match &指令.操作数1 {
+            操作数::立即小数(_) => true,
+            操作数::局部变量(i) => matches!(
+                self.当前局部变量表.get(*i),
+                Some(frontend::底层表示::类型定义::底层表示类型::小数64)
+            ),
+            _ => false,
+        };
+        let 右操作数 = 指令.操作数2.as_ref().unwrap_or(&操作数::无);
+        let 右是否小数 = match 右操作数 {
+            操作数::立即小数(_) => true,
+            操作数::局部变量(i) => matches!(
+                self.当前局部变量表.get(*i),
+                Some(frontend::底层表示::类型定义::底层表示类型::小数64)
+            ),
+            _ => false,
+        };
+        let 结果类型 = if 左是否小数 || 右是否小数 {
+            frontend::底层表示::类型定义::底层表示类型::小数64
+        } else {
+            frontend::底层表示::类型定义::底层表示类型::整数64
+        };
+        self.记录结果类型(&指令.结果, 结果类型);
+        Ok(())
+    }
+
+    /// 取负：整数标签原生 ineg（与 base wrapping_neg 等价）、小数标签原生 fneg，其余慢路径 base。
+    fn 发射取负快慢路径(
+        &mut self,
+        构建器: &mut FunctionBuilder,
+        模块: &mut ObjectModule,
+        指令: &三地址码,
+    ) -> Result<(), String> {
+        use cranelift_codegen::ir::condcodes::IntCC;
+        let (标签, 载荷) = self.取操作数标签与值_含字符串(构建器, 模块, &指令.操作数1)?;
+        let 标签_整数值 = 构建器.ins().iconst(types::I64, 标签_整数 as i64);
+        let 标签_小数值 = 构建器.ins().iconst(types::I64, 标签_小数 as i64);
+        let 是整数 = 构建器.ins().icmp(IntCC::Equal, 标签, 标签_整数值);
+        let 是小数 = 构建器.ins().icmp(IntCC::Equal, 标签, 标签_小数值);
+        let 整数块 = 构建器.create_block();
+        let 判小数块 = 构建器.create_block();
+        let 小数块 = 构建器.create_block();
+        let 慢块 = 构建器.create_block();
+        let 合并块 = 构建器.create_block();
+        构建器.ins().brif(是整数, 整数块, &[], 判小数块, &[]);
+        构建器.switch_to_block(判小数块);
+        构建器.ins().brif(是小数, 小数块, &[], 慢块, &[]);
+
+        构建器.switch_to_block(整数块);
+        let 负整数 = 构建器.ins().ineg(载荷);
+        self.存储值对(构建器, &指令.结果, 标签_整数值, 负整数);
+        构建器.ins().jump(合并块, &[]);
+
+        构建器.switch_to_block(小数块);
+        let 小数值 = 构建器.ins().bitcast(types::F64, MemFlags::new(), 载荷);
+        let 负小数 = 构建器.ins().fneg(小数值);
+        let 负小数值 = 构建器.ins().bitcast(types::I64, MemFlags::new(), 负小数);
+        self.存储值对(构建器, &指令.结果, 标签_小数值, 负小数值);
+        构建器.ins().jump(合并块, &[]);
+
+        构建器.switch_to_block(慢块);
+        self.发射慢路径堆操作(构建器, 模块, 指令, base::堆操作::堆_取负)?;
+        构建器.ins().jump(合并块, &[]);
+
+        构建器.switch_to_block(合并块);
+        self.记录结果类型(&指令.结果, frontend::底层表示::类型定义::底层表示类型::整数64);
         Ok(())
     }
 
@@ -227,11 +778,9 @@ impl 编译器 {
         //   ★必须早于任何可能提前返回的调用：`编译递增调用深度` 经 `注入异常检查` 可能跳到「异常提前返回块」，
         //     而该路径会弹出一帧 ⇒ 若压栈晚于它，将发生「少压多弹」⇒ 帧链错位。
         self.建立影子帧(&mut 构建器, 模块, 底层表示函数)?;
-        // ── 失控递归防护：每个用户函数 prologue 递增调用深度（超上限抛「栈溢出」）──
-        self.编译递增调用深度(&mut 构建器, 模块)?;
-        // ★ 2026-09-28（**F8-① 修复**）prologue **压入调用帧**：使编译模式异常 `堆栈` 字段可用。
-        //   与下方 4 处 `编译弹出调用帧`（与 `编译递减调用深度` 同点）严格配对 ✓。
-        self.编译压入调用帧(&mut 构建器, 模块, &底层表示函数.名称)?;
+        // 合并版 prologue：一次 C ABI 完成「递增调用深度（超限抛栈溢出）+ 压入异常调用栈（零分配）」，
+        // 其后注入异常检查（栈溢出可被捕获）。与下方 4 处 `编译离开函数帧` 严格配对。
+        self.编译进入函数帧(&mut 构建器, 模块, &底层表示函数.名称)?;
         构建器.ins().jump(首块, &[]);
         // 显式 seal 入口块，确保后继块 use_var 能从入口块解析参数变量值。
         构建器.seal_block(入口块);
@@ -247,19 +796,15 @@ impl 编译器 {
             }
             // 🆕 统一帧契约（UFC）：异常提前返回同样必须**弹出编译帧**（与 prologue 压栈配对）
             self.弹出影子帧(&mut 构建器, 模块)?;
-            // ── 失控递归防护：异常提前返回路径也须配对递减调用深度 ──
-            self.编译递减调用深度(&mut 构建器, 模块)?;
-            // ★ 2026-09-28（F8-① 修复）：与 prologue 压入调用帧配对（异常提前返回路径）。
-            self.编译弹出调用帧(&mut 构建器, 模块)?;
+            // 异常提前返回路径配对离开函数帧（弹调用栈 + 递减深度）
+            self.编译离开函数帧(&mut 构建器, 模块)?;
             构建器.ins().return_(&[]);
         } else {
             构建器.switch_to_block(异常返回块);
             // 🆕 统一帧契约（UFC）：异常提前返回同样必须**弹出编译帧**（与 prologue 压栈配对）
             self.弹出影子帧(&mut 构建器, 模块)?;
-            // ── 失控递归防护：异常提前返回路径也须配对递减调用深度 ──
-            self.编译递减调用深度(&mut 构建器, 模块)?;
-            // ★ 2026-09-28（F8-① 修复）：与 prologue 压入调用帧配对（异常提前返回路径）。
-            self.编译弹出调用帧(&mut 构建器, 模块)?;
+            // 异常提前返回路径配对离开函数帧（弹调用栈 + 递减深度）
+            self.编译离开函数帧(&mut 构建器, 模块)?;
             构建器.ins().return_(&[]);
         }
 
@@ -335,17 +880,10 @@ impl 编译器 {
             .调试位置
             .as_ref()
             .map_or(false, |位置| !位置.文件路径.is_empty());
-        if 自带位置 || 操作码可抛(&指令.操作码) {
-            if let Some(位置文本) = self.当前异常位置文本.clone() {
-                let 字节 = 位置文本.as_bytes();
-                let 数据名 = format!("异常位置_{}", self.异常位置计数);
-                self.异常位置计数 += 1;
-                let 指针 = self.嵌入字节(模块, 构建器, 字节, &数据名)?;
-                let 长度值 = 构建器.ins().iconst(types::I64, 字节.len() as i64);
-                let 设置函数 = self.取异常函数(模块, "智语言_设置异常位置")?;
-                let 调用 = 模块.declare_func_in_func(设置函数, &mut 构建器.func);
-                构建器.ins().call(调用, &[指针, 长度值]);
-            }
+        // 由指令臂自行处理异常的 opcode：位置设置与异常检查仅在慢路径内发射（快路径不抛）。
+        let 指令臂处理异常 = 由指令臂处理异常(&指令.操作码);
+        if !指令臂处理异常 && (自带位置 || 操作码可抛(&指令.操作码)) {
+            self.发射设置异常位置(构建器, 模块)?;
         }
 
         match 指令.操作码 {
@@ -353,145 +891,36 @@ impl 编译器 {
                 if self.指令可静态整数化(指令) {
                     self.发射静态整数算术(构建器, 模块, 指令, base::堆操作::堆_加法)?;
                 } else {
-                // ⚡双模式⚡: 加法需按类型分派以与解释器 fn 加 一致：
-                //   整数+整数 → base C ABI `智语言_整数算术`（**禁止内联 iadd**，见 算术执行器.rs:151-153；
-                //     ⚠ 2026-09-25 校正：原文写「内联 iadd」，与现行实现相反——内联会让整数溢出/
-                //     语义分叉于 base 单源，故已改为委托 base。）
-                //   文本+文本 / 小数 / 混合 → 运行时 堆_加法（唯一真相，返回 (标签,载荷)）
-                // 此前无条件 iadd 会把文本/逻辑的「堆句柄 id」当整数相加，导致编译模式
-                // 字符串拼接/输出显示为堆 id（如 1004），与解释模式不一致。
-                use cranelift_codegen::ir::condcodes::IntCC;
-                let (左标签, 左载荷) = self.取操作数标签与值_含字符串(构建器, 模块, &指令.操作数1)?;
-                let (右标签, 右载荷) =
-                    self.取操作数标签与值_含字符串(构建器, 模块, 指令.操作数2.as_ref().unwrap_or(&操作数::无))?;
-                let 标签_整数值 = 构建器.ins().iconst(types::I64, 标签_整数 as i64);
-                let 左是整数 = 构建器.ins().icmp(IntCC::Equal, 左标签, 标签_整数值);
-                let 右是整数 = 构建器.ins().icmp(IntCC::Equal, 右标签, 标签_整数值);
-                let 均整数 = 构建器.ins().band(左是整数, 右是整数);
-
-                let 快速块 = 构建器.create_block();
-                let 运行时块 = 构建器.create_block();
-                let 合并块 = 构建器.create_block();
-                构建器.append_block_param(合并块, types::I64); // 结果标签
-                构建器.append_block_param(合并块, types::I64); // 结果载荷
-                构建器.ins().brif(均整数, 快速块, &[], 运行时块, &[]);
-
-                // 快速路径：整数 + 整数（经 base C ABI 智语言_整数算术，单源真相，杜绝 iadd 内联分叉）
-                构建器.switch_to_block(快速块);
-                let 和 = self.整数算术快速(构建器, 模块, base::堆操作::堆_加法, 左载荷, 右载荷)?;
-                构建器.ins().jump(合并块, &[标签_整数值, 和]);
-
-                // 运行时路径：文本拼接 / 小数 / 混合 → 智语言_堆操作(堆_加法)
-                构建器.switch_to_block(运行时块);
-                let (运行标签, 运行载荷) =
-                    self.运行时加法(构建器, 模块, 左标签, 左载荷, 右标签, 右载荷)?;
-                构建器.ins().jump(合并块, &[运行标签, 运行载荷]);
-
-                // 合并
-                构建器.switch_to_block(合并块);
-                let 参数 = 构建器.block_params(合并块);
-                let 结果标签 = 参数[0];
-                let 结果载荷 = 参数[1];
-                self.存储值对(构建器, &指令.结果, 结果标签, 结果载荷);
-                self.记录局部整数状态(&指令.结果, false);
+                    self.发射整数算术快慢路径(构建器, 模块, 指令, 数值算术种类::加法)?;
                 }
             }
             操作码::减法 => {
                 if self.指令可静态整数化(指令) {
                     self.发射静态整数算术(构建器, 模块, 指令, base::堆操作::堆_减法)?;
                 } else {
-                // ⚡双模式⚡: 减法照搬加法 类型分派 先例（base 堆_减法 整数=wrapping_sub，语义已统一）：
-                //   整数-整数 → 内联 isub（快速路径，避免每次减法锁全局堆/分配缓冲）
-                //   小数 / 混合 / 句柄 → 运行时 堆_减法（唯一真相，返回 (标签,载荷)）
-                use cranelift_codegen::ir::condcodes::IntCC;
-                let (左标签, 左载荷) = self.取操作数标签与值_含字符串(构建器, 模块, &指令.操作数1)?;
-                let (右标签, 右载荷) =
-                    self.取操作数标签与值_含字符串(构建器, 模块, 指令.操作数2.as_ref().unwrap_or(&操作数::无))?;
-                let 标签_整数值 = 构建器.ins().iconst(types::I64, 标签_整数 as i64);
-                let 左是整数 = 构建器.ins().icmp(IntCC::Equal, 左标签, 标签_整数值);
-                let 右是整数 = 构建器.ins().icmp(IntCC::Equal, 右标签, 标签_整数值);
-                let 均整数 = 构建器.ins().band(左是整数, 右是整数);
-
-                let 快速块 = 构建器.create_block();
-                let 运行时块 = 构建器.create_block();
-                let 合并块 = 构建器.create_block();
-                构建器.append_block_param(合并块, types::I64); // 结果标签
-                构建器.append_block_param(合并块, types::I64); // 结果载荷
-                构建器.ins().brif(均整数, 快速块, &[], 运行时块, &[]);
-
-                // 快速路径：整数 - 整数（经 base C ABI 智语言_整数算术，单源真相，杜绝 isub 内联分叉）
-                构建器.switch_to_block(快速块);
-                let 差 = self.整数算术快速(构建器, 模块, base::堆操作::堆_减法, 左载荷, 右载荷)?;
-                构建器.ins().jump(合并块, &[标签_整数值, 差]);
-
-                // 运行时路径：小数 / 混合 → 智语言_堆操作(堆_减法)
-                构建器.switch_to_block(运行时块);
-                let (运行标签, 运行载荷) =
-                    self.运行时减法(构建器, 模块, 左标签, 左载荷, 右标签, 右载荷)?;
-                构建器.ins().jump(合并块, &[运行标签, 运行载荷]);
-
-                // 合并
-                构建器.switch_to_block(合并块);
-                let 参数 = 构建器.block_params(合并块);
-                self.存储值对(构建器, &指令.结果, 参数[0], 参数[1]);
-                self.记录局部整数状态(&指令.结果, false);
+                    self.发射整数算术快慢路径(构建器, 模块, 指令, 数值算术种类::减法)?;
                 }
             }
             操作码::乘法 => {
                 if self.指令可静态整数化(指令) {
                     self.发射静态整数算术(构建器, 模块, 指令, base::堆操作::堆_乘法)?;
                 } else {
-                // ⚡双模式⚡: 乘法照搬加法 类型分派 先例（base 堆_乘法 整数=wrapping_mul，语义已统一）：
-                //   整数*整数 → 内联 imul（快速路径，避免每次乘法锁全局堆/分配缓冲）
-                //   小数 / 混合 / 句柄 → 运行时 堆_乘法（唯一真相，返回 (标签,载荷)）
-                use cranelift_codegen::ir::condcodes::IntCC;
-                let (左标签, 左载荷) = self.取操作数标签与值_含字符串(构建器, 模块, &指令.操作数1)?;
-                let (右标签, 右载荷) =
-                    self.取操作数标签与值_含字符串(构建器, 模块, 指令.操作数2.as_ref().unwrap_or(&操作数::无))?;
-                let 标签_整数值 = 构建器.ins().iconst(types::I64, 标签_整数 as i64);
-                let 左是整数 = 构建器.ins().icmp(IntCC::Equal, 左标签, 标签_整数值);
-                let 右是整数 = 构建器.ins().icmp(IntCC::Equal, 右标签, 标签_整数值);
-                let 均整数 = 构建器.ins().band(左是整数, 右是整数);
-
-                let 快速块 = 构建器.create_block();
-                let 运行时块 = 构建器.create_block();
-                let 合并块 = 构建器.create_block();
-                构建器.append_block_param(合并块, types::I64); // 结果标签
-                构建器.append_block_param(合并块, types::I64); // 结果载荷
-                构建器.ins().brif(均整数, 快速块, &[], 运行时块, &[]);
-
-                // 快速路径：整数 * 整数（经 base C ABI 智语言_整数算术，单源真相，杜绝 imul 内联分叉）
-                构建器.switch_to_block(快速块);
-                let 积 = self.整数算术快速(构建器, 模块, base::堆操作::堆_乘法, 左载荷, 右载荷)?;
-                构建器.ins().jump(合并块, &[标签_整数值, 积]);
-
-                // 运行时路径：小数 / 混合 → 智语言_堆操作(堆_乘法)
-                构建器.switch_to_block(运行时块);
-                let (运行标签, 运行载荷) =
-                    self.运行时乘法(构建器, 模块, 左标签, 左载荷, 右标签, 右载荷)?;
-                构建器.ins().jump(合并块, &[运行标签, 运行载荷]);
-
-                // 合并
-                构建器.switch_to_block(合并块);
-                let 参数 = 构建器.block_params(合并块);
-                self.存储值对(构建器, &指令.结果, 参数[0], 参数[1]);
-                self.记录局部整数状态(&指令.结果, false);
+                    self.发射整数算术快慢路径(构建器, 模块, 指令, 数值算术种类::乘法)?;
                 }
             }
             操作码::除法 => {
-                // ⚡统一⚡ 与加减乘一致：直接取 LIR 真实标签(77/78) + store-to-buffer 调 智语言_堆操作，
-                // 规避 二元算术类型安全 用 iconst 构造类型标志在 Cranelift 优化下常量错乱的 parity bug。
-                let (左标签, 左载荷) = self.取操作数标签与值_含字符串(构建器, 模块, &指令.操作数1)?;
-                let (右标签, 右载荷) = self.取操作数标签与值_含字符串(构建器, 模块, 指令.操作数2.as_ref().unwrap_or(&操作数::无))?;
-                let (运行标签, 运行载荷) = self.运行时除法(构建器, 模块, 左标签, 左载荷, 右标签, 右载荷)?;
-                // ⚡双模式⚡: 除零已在运行时 堆_除法 触发"除零错误"异常，异常检查改由主循环自动注入。
-                self.存储值对(构建器, &指令.结果, 运行标签, 运行载荷);
-                // 除法结果恒为 小数：修正 当前局部变量表，避免下游混合运算把 f64 位模式当整数传入运行时。
-                self.记录结果类型(&指令.结果, frontend::底层表示::类型定义::底层表示类型::小数64);
+                self.发射数值除法快慢路径(构建器, 模块, 指令)?;
             }
             操作码::等于 => {
-                // ⚡双模式⚡ 内容相等：经运行时 堆_实例相等(31) 深度比较，与解释器 值深度相等 对齐
-                self.编译堆操作(构建器, 模块, 指令, base::堆操作::堆_实例相等)?;
+                // 整数对/小数对原生比较；其余类型（文本/结构体/混合/NaN 之外的深度比较）走慢路径堆_实例相等。
+                self.发射数值比较快慢路径(
+                    构建器,
+                    模块,
+                    指令,
+                    cranelift_codegen::ir::condcodes::IntCC::Equal,
+                    cranelift_codegen::ir::condcodes::FloatCC::Equal,
+                    base::堆操作::堆_实例相等,
+                )?;
             }
             操作码::加载 => {
                 let 源已知整数 = self.操作数静态整数(&指令.操作数1);
@@ -621,98 +1050,112 @@ impl 编译器 {
 
             // ── 比较运算 ──
             操作码::不等于 => {
-                // ⚡双模式⚡ 内容不等：经运行时 堆_实例不等(32) 深度比较，与解释器 值深度相等 对齐
-                self.编译堆操作(构建器, 模块, 指令, base::堆操作::堆_实例不等)?;
+                // 整数对/小数对原生 !=；其余走慢路径 堆_实例不等（深度比较否定）。
+                self.发射数值比较快慢路径(
+                    构建器,
+                    模块,
+                    指令,
+                    cranelift_codegen::ir::condcodes::IntCC::NotEqual,
+                    cranelift_codegen::ir::condcodes::FloatCC::NotEqual,
+                    base::堆操作::堆_实例不等,
+                )?;
             }
             操作码::小于 => {
-                // ⚡双模式⚡ 统一委托 base 堆_小于（数值比较），消除与解释器 f64 比较的语义分歧（混合整数/小数载荷比较错误）
-                self.编译堆操作(构建器, 模块, 指令, base::堆操作::堆_小于)?;
+                self.发射数值比较快慢路径(
+                    构建器,
+                    模块,
+                    指令,
+                    cranelift_codegen::ir::condcodes::IntCC::SignedLessThan,
+                    cranelift_codegen::ir::condcodes::FloatCC::LessThan,
+                    base::堆操作::堆_小于,
+                )?;
             }
             操作码::大于 => {
-                self.编译堆操作(构建器, 模块, 指令, base::堆操作::堆_大于)?;
+                self.发射数值比较快慢路径(
+                    构建器,
+                    模块,
+                    指令,
+                    cranelift_codegen::ir::condcodes::IntCC::SignedGreaterThan,
+                    cranelift_codegen::ir::condcodes::FloatCC::GreaterThan,
+                    base::堆操作::堆_大于,
+                )?;
             }
             操作码::小于等于 => {
-                self.编译堆操作(构建器, 模块, 指令, base::堆操作::堆_小于等于)?;
+                self.发射数值比较快慢路径(
+                    构建器,
+                    模块,
+                    指令,
+                    cranelift_codegen::ir::condcodes::IntCC::SignedLessThanOrEqual,
+                    cranelift_codegen::ir::condcodes::FloatCC::LessThanOrEqual,
+                    base::堆操作::堆_小于等于,
+                )?;
             }
             操作码::大于等于 => {
-                self.编译堆操作(构建器, 模块, 指令, base::堆操作::堆_大于等于)?;
+                self.发射数值比较快慢路径(
+                    构建器,
+                    模块,
+                    指令,
+                    cranelift_codegen::ir::condcodes::IntCC::SignedGreaterThanOrEqual,
+                    cranelift_codegen::ir::condcodes::FloatCC::GreaterThanOrEqual,
+                    base::堆操作::堆_大于等于,
+                )?;
             }
 
             // ── 位运算 ──
             操作码::位与 => {
-                // ⚡双模式⚡ 统一委托 base 堆_位与（整数 else 空值），消除与解释器内联的语义分歧（非整数操作数）
-                self.编译堆操作(构建器, 模块, 指令, base::堆操作::堆_位与)?;
+                self.发射整数位运算快慢路径(构建器, 模块, 指令, 二元整数位种类::位与, base::堆操作::堆_位与)?;
             }
             操作码::位或 => {
-                self.编译堆操作(构建器, 模块, 指令, base::堆操作::堆_位或)?;
+                self.发射整数位运算快慢路径(构建器, 模块, 指令, 二元整数位种类::位或, base::堆操作::堆_位或)?;
             }
             操作码::异或 => {
-                self.编译堆操作(构建器, 模块, 指令, base::堆操作::堆_异或)?;
+                self.发射整数位运算快慢路径(构建器, 模块, 指令, 二元整数位种类::异或, base::堆操作::堆_异或)?;
             }
             操作码::位非 => {
-                self.编译堆操作(构建器, 模块, 指令, base::堆操作::堆_位非)?;
+                use cranelift_codegen::ir::condcodes::IntCC;
+                let (标签, 载荷) = self.取操作数标签与值_含字符串(构建器, 模块, &指令.操作数1)?;
+                let 标签_整数值 = 构建器.ins().iconst(types::I64, 标签_整数 as i64);
+                let 是整数 = 构建器.ins().icmp(IntCC::Equal, 标签, 标签_整数值);
+                let 快块 = 构建器.create_block();
+                let 慢块 = 构建器.create_block();
+                let 合并块 = 构建器.create_block();
+                构建器.ins().brif(是整数, 快块, &[], 慢块, &[]);
+                构建器.switch_to_block(快块);
+                let 取反 = 构建器.ins().bnot(载荷);
+                self.存储值对(构建器, &指令.结果, 标签_整数值, 取反);
+                构建器.ins().jump(合并块, &[]);
+                构建器.switch_to_block(慢块);
+                self.发射慢路径堆操作(构建器, 模块, 指令, base::堆操作::堆_位非)?;
+                构建器.ins().jump(合并块, &[]);
+                构建器.switch_to_block(合并块);
             }
             操作码::左移 => {
-                self.编译堆操作(构建器, 模块, 指令, base::堆操作::堆_左移)?;
+                self.发射整数位运算快慢路径(构建器, 模块, 指令, 二元整数位种类::左移, base::堆操作::堆_左移)?;
             }
             操作码::右移 => {
-                self.编译堆操作(构建器, 模块, 指令, base::堆操作::堆_右移)?;
+                self.发射整数位运算快慢路径(构建器, 模块, 指令, 二元整数位种类::右移, base::堆操作::堆_右移)?;
             }
 
-            // ── 逻辑运算（统一委托 base 真值语义：整数 1&&2 应为真，band 载荷会得假）──
+            // ── 逻辑运算 ──
             操作码::逻辑与 => {
-                self.编译堆操作(构建器, 模块, 指令, base::堆操作::堆_逻辑与)?;
+                self.发射逻辑运算原生(构建器, 模块, 指令, false, false)?;
             }
             操作码::逻辑或 => {
-                self.编译堆操作(构建器, 模块, 指令, base::堆操作::堆_逻辑或)?;
+                self.发射逻辑运算原生(构建器, 模块, 指令, false, true)?;
             }
             操作码::逻辑非 => {
-                self.编译堆操作(构建器, 模块, 指令, base::堆操作::堆_逻辑非)?;
+                self.发射逻辑运算原生(构建器, 模块, 指令, true, false)?;
             }
 
             // ── 算术扩展 ──
             操作码::整除 => {
-                // ⚡双模式⚡: 与解释器 操作码::整除 完全一致——统一委托运行时 堆_整除（floor 向下取整，三类型支持，除零抛异常）。
-                // ⚡统一⚡ 与加减乘一致：直接取 LIR 真实标签 + store-to-buffer 调 智语言_堆操作，规避 iconst 标志常量错乱 parity bug。
-                let (左标签, 左载荷) = self.取操作数标签与值_含字符串(构建器, 模块, &指令.操作数1)?;
-                let (右标签, 右载荷) = self.取操作数标签与值_含字符串(构建器, 模块, 指令.操作数2.as_ref().unwrap_or(&操作数::无))?;
-                let (运行标签, 运行载荷) = self.运行时整除(构建器, 模块, 左标签, 左载荷, 右标签, 右载荷)?;
-                // 除零已在运行时 堆_整除 触发「除零错误」异常，异常检查改由主循环自动注入。
-                self.存储值对(构建器, &指令.结果, 运行标签, 运行载荷);
-                // 整除结果恒为整数：修正 当前局部变量表，与运行时真相一致（双模统一）。
-                self.记录结果类型(&指令.结果, frontend::底层表示::类型定义::底层表示类型::整数64);
+                self.发射整数整除快慢路径(构建器, 模块, 指令)?;
             }
             操作码::取余 => {
-                // ⚡双模式⚡ 统一委托 base 堆_取余（除零异常+数学非负余数），消除与解释器/运行时三轨并存
-                self.编译堆操作(构建器, 模块, 指令, base::堆操作::堆_取余)?;
-                // 取余结果类型跟随操作数：任一操作数为小数→小数64（运行时返回非负小数余数），
-                // 否则→整数64。与 语句转换.rs 降级类型标注 完全一致，双模统一。
-                // 此前误标恒整数64，致 5.5 % 2 的小数余数 1.5 按整数槽存放→位模式损坏。
-                // ⚠ 必须用「纯静态查询」判定类型：不得调用 取操作数类型与载荷（会 emit 加载指令，
-                // 在 编译堆操作 的 store 之后产生 non-dominating 值错误）。
-                let 左是否小数 = match &指令.操作数1 {
-                    操作数::立即小数(_) => true,
-                    操作数::局部变量(i) => matches!(self.当前局部变量表.get(*i), Some(frontend::底层表示::类型定义::底层表示类型::小数64)),
-                    _ => false,
-                };
-                let 右操作数 = 指令.操作数2.as_ref().unwrap_or(&操作数::无);
-                let 右是否小数 = match 右操作数 {
-                    操作数::立即小数(_) => true,
-                    操作数::局部变量(i) => matches!(self.当前局部变量表.get(*i), Some(frontend::底层表示::类型定义::底层表示类型::小数64)),
-                    _ => false,
-                };
-                let 结果类型 = if 左是否小数 || 右是否小数 {
-                    frontend::底层表示::类型定义::底层表示类型::小数64
-                } else {
-                    frontend::底层表示::类型定义::底层表示类型::整数64
-                };
-                self.记录结果类型(&指令.结果, 结果类型);
+                self.发射整数取余快慢路径(构建器, 模块, 指令)?;
             }
             操作码::取负 => {
-                // ⚡双模式⚡ 统一委托 base 堆_取负（按标签分派：整数→负整数/小数→负小数/其他→空值），
-                // 消除编译器无条件 isub(0,载荷) 对小数操作数的错误（f64 位模式整数减法+误标整数标签）
-                self.编译堆操作(构建器, 模块, 指令, base::堆操作::堆_取负)?;
-                self.记录结果类型(&指令.结果, frontend::底层表示::类型定义::底层表示类型::整数64);
+                self.发射取负快慢路径(构建器, 模块, 指令)?;
             }
 
             // ── 类型转换（真值转换，非仅重打标签）──
@@ -1224,7 +1667,7 @@ impl 编译器 {
         // ⚡双模式⚡ 增强1：可抛 opcode 自动注入异常检查（单一真相 = 前端 指令集::操作码可抛）。
         //   替除「各 arm 手插 + 编译堆操作 内部注入」的纪律，新增可抛 opcode 漏插即被 base 契约/双模门禁捕获，
         //   根除 X1/X2A 类「只在编译模式出现」的异常泄漏回归。
-        if frontend::底层表示::指令集::操作码可抛(&指令.操作码) {
+        if !指令臂处理异常 && frontend::底层表示::指令集::操作码可抛(&指令.操作码) {
             self.注入异常检查(构建器, 模块)?;
         }
         Ok(())
@@ -1356,10 +1799,7 @@ impl 编译器 {
                 }
                 // 🆕 统一帧契约（UFC）：正常返回前**弹出编译帧**（与 prologue 压栈配对）
                 self.弹出影子帧(构建器, 模块)?;
-                // ── 失控递归防护：正常返回前配对递减调用深度 ──
-                self.编译递减调用深度(构建器, 模块)?;
-                // ★ 2026-09-28（F8-① 修复）：与 prologue 压入调用帧配对（正常返回路径）。
-                self.编译弹出调用帧(构建器, 模块)?;
+                self.编译离开函数帧(构建器, 模块)?;
                 构建器.ins().return_(&[]);
             }
             终止指令::返回(None) => {
@@ -1368,10 +1808,7 @@ impl 编译器 {
                 发射catch弹栈(self, 构建器, 模块)?;
                 // 🆕 统一帧契约（UFC）：正常返回前**弹出编译帧**（与 prologue 压栈配对）
                 self.弹出影子帧(构建器, 模块)?;
-                // ── 失控递归防护：正常返回前配对递减调用深度 ──
-                self.编译递减调用深度(构建器, 模块)?;
-                // ★ 2026-09-28（F8-① 修复）：与 prologue 压入调用帧配对（正常返回路径）。
-                self.编译弹出调用帧(构建器, 模块)?;
+                self.编译离开函数帧(构建器, 模块)?;
                 构建器.ins().return_(&[]);
             }
             终止指令::无条件跳转(目标) => {
@@ -1737,4 +2174,31 @@ impl 编译器 {
         Ok(地址)
     }
 
+}
+
+#[cfg(test)]
+mod 由指令臂处理异常契约 {
+    use super::{由指令臂处理异常, 操作码, 操作码可抛};
+
+    /// 白名单必须列出自己负责异常的每个 opcode；同时集合必须 ⊆ 操作码可抛，
+    /// 否则「指令臂接管」会把本应由公共路径注入的异常检查/位置设置吞掉。
+    #[test]
+    fn 由指令臂处理异常集合为可抛子集() {
+        let 白名单 = vec![
+            操作码::加法, 操作码::减法, 操作码::乘法, 操作码::取负,
+            操作码::等于, 操作码::不等于,
+            操作码::小于, 操作码::大于, 操作码::小于等于, 操作码::大于等于,
+            操作码::位与, 操作码::位或, 操作码::异或, 操作码::位非, 操作码::左移, 操作码::右移,
+            操作码::逻辑与, 操作码::逻辑或, 操作码::逻辑非,
+            操作码::整除, 操作码::取余,
+            操作码::除法,
+        ];
+        for 码 in &白名单 {
+            assert!(由指令臂处理异常(码), "白名单清单漏列 {:?}", 码);
+            assert!(操作码可抛(码), "白名单含不可抛 opcode {:?}（不是 操作码可抛 子集）", 码);
+        }
+        // 未在清单内的普通 opcode 不得被白名单接管
+        assert!(!由指令臂处理异常(&操作码::幂));
+        assert!(!由指令臂处理异常(&操作码::深度复制));
+    }
 }
