@@ -19,7 +19,7 @@ impl crate::虚拟机::虚拟机 {
         if task_value.标签 == 标签_句柄 {
             if let Some(堆数据::闭包环境 { 函数索引, 捕获变量 }) = 堆读取(task_value.句柄) {
                 let func_idx = 函数索引;
-                if func_idx >= frontend::底层表示::模块结构::用户函数索引基址 && func_idx < 65535 {
+                if func_idx >= frontend::底层表示::模块结构::用户函数索引基址 {
                     let fi = func_idx - frontend::底层表示::模块结构::用户函数索引基址;
                     if fi < self.函数表.len() {
                         let 参数: Vec<base::公共服务::拥有值> =
@@ -91,7 +91,7 @@ impl crate::虚拟机::虚拟机 {
         // 再按 处理调用寄存器 约定减去 200 得到运行时函数表索引。
         if task_value.标签 == 标签_函数指针 {
             let func_idx = task_value.取函数索引().unwrap_or(0);
-            if func_idx < 65535 {
+            {
                 let fi = if func_idx >= frontend::底层表示::模块结构::用户函数索引基址 { func_idx - frontend::底层表示::模块结构::用户函数索引基址 } else { func_idx };
                 if fi < self.函数表.len() {
                     let 参数: Vec<base::公共服务::拥有值> = vec![];

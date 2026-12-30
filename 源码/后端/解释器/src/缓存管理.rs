@@ -127,7 +127,10 @@ impl 缓存管理器 {
         let 文件路径 = self.缓存文件路径(键);
         if 文件路径.exists() {
             if let Ok(数据) = fs::read(&文件路径) {
-                if 数据.len() >= 4 && &数据[0..4] == &0x43534C42u32.to_le_bytes() {
+                if 数据.len() >= 6
+                    && &数据[0..4] == &crate::字节码格式::魔数.to_le_bytes()
+                    && u16::from_le_bytes([数据[4], 数据[5]]) == crate::字节码格式::当前主版本
+                {
                     self.添加到内存缓存(键.clone(), 数据.clone());
                     return Some(数据);
                 }

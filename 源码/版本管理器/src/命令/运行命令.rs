@@ -457,7 +457,10 @@ fn 读取字节码缓存(缓存文件路径: &std::path::Path, 签名文件: &st
     // 先用构建签名前缀快速排除，避免每次未命中都读整份字节码
     if !上次签名.trim().starts_with(构建签名) { return None; }
     let 字节码 = fs::read(缓存文件路径).ok()?;
-    if 字节码.len() < 4 || &字节码[0..4] != &0x43534C42u32.to_le_bytes() { return None; }
+    if 字节码.len() < 6
+        || &字节码[0..4] != &interpreter::字节码格式::魔数.to_le_bytes()
+        || u16::from_le_bytes([字节码[4], 字节码[5]]) != interpreter::字节码格式::当前主版本
+    { return None; }
     if 上次签名.trim() != 字节码缓存签名(构建签名, &字节码) { return None; }
     Some(字节码)
 }

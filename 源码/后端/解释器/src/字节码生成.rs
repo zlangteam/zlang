@@ -12,12 +12,12 @@ pub struct 字节码生成器 {
     pub 常量池: Vec<常量条目>,
     pub 函数表: Vec<函数条目>,
     pub 代码段: Vec<u8>,
-    pub 字符串表: HashMap<String, u16>,
+    pub 字符串表: HashMap<String, u32>,
     pub 标签偏移: HashMap<usize, usize>,
     pub 待回填跳转: Vec<(usize, usize)>,
     pub 待回填条件跳转: Vec<(usize, usize, usize, usize)>,
     pub 待回填异常处理: Vec<(usize, usize)>, // (字节码位置, 目标块标识)
-    pub 调试信息: Vec<(u16, u32, u16)>,
+    pub 调试信息: Vec<(u32, u32, u16)>,
     pub 参数缓冲: Vec<底层表示操作数>,  // 缓冲CALL前的LOAD(结果:无)参数
     pub 源模块路径: String,              // 真实源文件路径（供异常位置统一为「路径:行:列」）
     /// 🆕 V4 方案B S2a：每函数异常表（与 函数表 同序）——(块起始代码偏移, 类别码 1捕获/2收尾, 目标块代码偏移)。
@@ -30,12 +30,12 @@ pub enum 常量条目 { 整数(i64), 小数(f64), 文本(String), 逻辑(bool), 
 
 #[derive(Debug, Clone)]
 pub struct 函数条目 {
-    pub 名称索引: u16,
-    pub 参数数量: u16,
-    pub 局部变量数量: u16,
-    pub 基本块数量: u16,
+    pub 名称索引: u32,
+    pub 参数数量: u32,
+    pub 局部变量数量: u32,
+    pub 基本块数量: u32,
     pub 代码偏移: u32,
-    pub 代码长度: u16,
+    pub 代码长度: u32,
 }
 
 impl 字节码生成器 {
@@ -56,8 +56,8 @@ impl 字节码生成器 {
         }
     }
 
-    /// 生成字节码。⚠️ 返回 Result：单函数代码长度/跳转目标/调试偏移均以 u16 编码（64KB 硬上限），
-    /// 超限静默截断会导致跳转回绕/行号错乱（难排查的运行时错误），故显式报错。
+    /// 生成字节码。V7 起所有数量/长度/索引均以 u32 编码（单函数长度上限为 4GB，实际等同无限），
+    /// 不再有 64KB 单函数限制。
     pub fn 生成(&mut self, 模块: &底层表示模块) -> Result<Vec<u8>, String> {
         self.收集常量(模块);
         for 函数 in &模块.函数列表 { self.生成函数(函数)?; }
@@ -115,20 +115,20 @@ impl 字节码生成器 {
             .collect();
         self.函数异常表.push(本函数异常表);
         let 实际长度 = self.代码段.len() - 代码起始 as usize;
-        if 实际长度 > u16::MAX as usize {
+        if 实际长度 > u32::MAX as usize {
             return Err(format!(
-                "函数「{}」生成的字节码超过 64KB 上限（{} 字节），当前解释器限制单函数 64KB，请拆分函数",
+                "函数「{}」生成的字节码超过 4GB 上限（{} 字节），请拆分函数",
                 函数.名称, 实际长度
             ));
         }
-        let 代码长度 = 实际长度 as u16;
+        let 代码长度 = 实际长度 as u32;
 
         let 名称索引 = self.插入字符串(&函数.名称);
         self.函数表.push(函数条目 {
             名称索引,
-            参数数量: 函数.形参列表.len() as u16,
-            局部变量数量: 函数.局部变量表.len() as u16,
-            基本块数量: 函数.基本块列表.len() as u16,
+            参数数量: 函数.形参列表.len() as u32,
+            局部变量数量: 函数.局部变量表.len() as u32,
+            基本块数量: 函数.基本块列表.len() as u32,
             代码偏移: 代码起始,
             代码长度,
         });
@@ -137,7 +137,7 @@ impl 字节码生成器 {
 
     /// V3纯寄存器式指令发射：LOAD(结果:无)缓冲参数，CALL内嵌参数编码
     fn 发射指令(&mut self, 指令: &三地址码) {
-        let 当前偏移 = self.代码段.len() as u16;
+        let 当前偏移 = self.代码段.len() as u32;
         if let Some(ref 位置) = 指令.调试位置 {
             // 仅记录含真实源路径的调试位置，过滤 源码位置::默认() 产生的 (0,0) 无效条目，
             // 避免解释器按 IP 反查时误匹配到相邻指令的空位置
@@ -165,13 +165,13 @@ impl 字节码生成器 {
                 return;
             }
 
-            // CALL：内嵌编码参数 — func_idx(u16) arg_count(u8) dest(operand) arg1...argN
+            // CALL：内嵌编码参数 — func_idx(u32) arg_count(u8) dest(operand) arg1...argN
             底层表示操作码::调用 => {
                 self.代码段.push(字节码格式::操作码::调用);
                 let 函数索引 = if let 底层表示操作数::函数引用(索引) = &指令.操作数1 {
                     *索引
                 } else { 0 };
-                self.代码段.extend_from_slice(&(函数索引 as u16).to_le_bytes());
+                self.代码段.extend_from_slice(&(函数索引 as u32).to_le_bytes());
                 self.代码段.push(self.参数缓冲.len() as u8);
                 self.发射操作数(&指令.结果);
                 let 参数们: Vec<_> = self.参数缓冲.drain(..).collect();
@@ -194,13 +194,13 @@ impl 字节码生成器 {
                 return;
             }
 
-            // 创建闭包（V3）：func_idx(u16) capture_count(u8) dest(operand) capt1...captN
+            // 创建闭包（V3）：func_idx(u32) capture_count(u8) dest(operand) capt1...captN
             底层表示操作码::创建闭包 => {
                 self.代码段.push(字节码格式::操作码::创建闭包);
                 let 函数索引 = if let 底层表示操作数::函数引用(索引) = &指令.操作数1 {
                     *索引
                 } else { 0 };
-                self.代码段.extend_from_slice(&(函数索引 as u16).to_le_bytes());
+                self.代码段.extend_from_slice(&(函数索引 as u32).to_le_bytes());
                 self.代码段.push(self.参数缓冲.len() as u8);
                 self.发射操作数(&指令.结果);
                 let 参数们: Vec<_> = self.参数缓冲.drain(..).collect();
@@ -210,13 +210,13 @@ impl 字节码生成器 {
                 return;
             }
 
-            // 🆕 FFI: 外部调用 — func_idx(u16) arg_count(u8) dest(operand) arg1...argN
+            // 🆕 FFI: 外部调用 — func_idx(u32) arg_count(u8) dest(operand) arg1...argN
             底层表示操作码::外部调用 => {
                 self.代码段.push(字节码格式::操作码::外部调用);
                 let 函数索引 = if let 底层表示操作数::函数引用(索引) = &指令.操作数1 {
                     *索引
                 } else { 0 };
-                self.代码段.extend_from_slice(&(函数索引 as u16).to_le_bytes());
+                self.代码段.extend_from_slice(&(函数索引 as u32).to_le_bytes());
                 self.代码段.push(self.参数缓冲.len() as u8);
                 self.发射操作数(&指令.结果);
                 let 参数们: Vec<_> = self.参数缓冲.drain(..).collect();
@@ -413,7 +413,7 @@ impl 字节码生成器 {
             终止指令::无条件跳转(目标) => {
                 self.代码段.push(字节码格式::操作码::跳转);
                 let 当前偏移 = self.代码段.len();
-                self.代码段.extend_from_slice(&0u16.to_le_bytes());
+                self.代码段.extend_from_slice(&0u32.to_le_bytes());
                 self.待回填跳转.push((当前偏移, *目标));
             }
             终止指令::条件跳转 { 条件, 真分支, 假分支 } => {
@@ -421,9 +421,9 @@ impl 字节码生成器 {
                 self.代码段.push(字节码格式::操作码::条件跳转);
                 self.发射操作数(条件);
                 let 真偏移位置 = self.代码段.len();
-                self.代码段.extend_from_slice(&0u16.to_le_bytes());
+                self.代码段.extend_from_slice(&0u32.to_le_bytes());
                 let 假偏移位置 = self.代码段.len();
-                self.代码段.extend_from_slice(&0u16.to_le_bytes());
+                self.代码段.extend_from_slice(&0u32.to_le_bytes());
                 self.待回填条件跳转.push((真偏移位置, *真分支, 假偏移位置, *假分支));
             }
             终止指令::返回(值) => {
@@ -436,19 +436,19 @@ impl 字节码生成器 {
                 }
             }
             终止指令::切换 { 值, 分支表, 默认分支 } => {
-                // ⚡双模式⚡ 枚举匹配 switch：操作码 + 值操作数 + 分支数(u16) + [(分支值 i64, 目标 u16 待回填)] + 默认分支(u16 待回填)
+                // ⚡双模式⚡ 枚举匹配 switch：操作码 + 值操作数 + 分支数(u32) + [(分支值 i64, 目标 u32 待回填)] + 默认分支(u32 待回填)
                 self.代码段.push(字节码格式::操作码::切换);
                 self.发射操作数(值);
-                let 分支数 = 分支表.len() as u16;
+                let 分支数 = 分支表.len() as u32;
                 self.代码段.extend_from_slice(&分支数.to_le_bytes());
                 for (分支值, 目标块) in 分支表 {
                     self.代码段.extend_from_slice(&分支值.to_le_bytes());
                     let 偏移位置 = self.代码段.len();
-                    self.代码段.extend_from_slice(&0u16.to_le_bytes());
+                    self.代码段.extend_from_slice(&0u32.to_le_bytes());
                     self.待回填跳转.push((偏移位置, *目标块));
                 }
                 let 默认偏移位置 = self.代码段.len();
-                self.代码段.extend_from_slice(&0u16.to_le_bytes());
+                self.代码段.extend_from_slice(&0u32.to_le_bytes());
                 self.待回填跳转.push((默认偏移位置, *默认分支));
             }
             _ => {}
@@ -456,34 +456,24 @@ impl 字节码生成器 {
     }
 
     fn 回填跳转(&mut self) -> Result<(), String> {
+        // V6（2026-12-28）：跳转目标由 u16 拓宽为 u32（解除整程序 64KB 限制）。
+        // V7：单函数代码长度等全部数量/索引也升为 u32（解除单函数 64KB 等上限）。
         for (偏移位置, 标签) in &self.待回填跳转 {
             if let Some(&目标偏移) = self.标签偏移.get(标签) {
-                if 目标偏移 > u16::MAX as usize {
-                    return Err(format!("跳转目标偏移 {} 超过 64KB 上限", 目标偏移));
-                }
-                self.代码段[*偏移位置..*偏移位置+2].copy_from_slice(&(目标偏移 as u16).to_le_bytes());
+                self.代码段[*偏移位置..*偏移位置+4].copy_from_slice(&(目标偏移 as u32).to_le_bytes());
             }
         }
         for (真偏移位置, 真标签, 假偏移位置, 假标签) in &self.待回填条件跳转 {
             if let Some(&真目标) = self.标签偏移.get(真标签) {
-                if 真目标 > u16::MAX as usize {
-                    return Err(format!("条件跳转真分支目标偏移 {} 超过 64KB 上限", 真目标));
-                }
-                self.代码段[*真偏移位置..*真偏移位置+2].copy_from_slice(&(真目标 as u16).to_le_bytes());
+                self.代码段[*真偏移位置..*真偏移位置+4].copy_from_slice(&(真目标 as u32).to_le_bytes());
             }
             if let Some(&假目标) = self.标签偏移.get(假标签) {
-                if 假目标 > u16::MAX as usize {
-                    return Err(format!("条件跳转假分支目标偏移 {} 超过 64KB 上限", 假目标));
-                }
-                self.代码段[*假偏移位置..*假偏移位置+2].copy_from_slice(&(假目标 as u16).to_le_bytes());
+                self.代码段[*假偏移位置..*假偏移位置+4].copy_from_slice(&(假目标 as u32).to_le_bytes());
             }
         }
         for (偏移位置, 块标识) in &self.待回填异常处理 {
             if let Some(&目标偏移) = self.标签偏移.get(块标识) {
-                if 目标偏移 > u16::MAX as usize {
-                    return Err(format!("异常处理目标偏移 {} 超过 64KB 上限", 目标偏移));
-                }
-                self.代码段[*偏移位置..*偏移位置+2].copy_from_slice(&(目标偏移 as u16).to_le_bytes());
+                self.代码段[*偏移位置..*偏移位置+4].copy_from_slice(&(目标偏移 as u32).to_le_bytes());
             }
         }
         Ok(())
@@ -493,7 +483,7 @@ impl 字节码生成器 {
         match 操作数 {
             // ⚡性能⚡ V4: 立即整数 短整数编码（-128..=127 → tag 0x0A + 1 字节 i8），
             // 大整数保持 tag 0x01 + 8 字节 i64（向后兼容）。小整数在字节码中占多数，
-            // 每个省 7 字节；跳转回填/函数长度 u16 等不受影响（纯新增 tag）。
+            // 每个省 7 字节（纯新增 tag，不影响其它字段编码）。
             底层表示操作数::立即整数(v) => {
                 if (-128i64..=127).contains(v) {
                     self.代码段.push(0x0A);
@@ -504,11 +494,11 @@ impl 字节码生成器 {
                 }
             }
             底层表示操作数::立即小数(v) => { self.代码段.push(0x02); self.代码段.extend_from_slice(&v.to_le_bytes()); }
-            底层表示操作数::常量(idx) => { self.代码段.push(0x03); self.代码段.extend_from_slice(&(*idx as u16).to_le_bytes()); }
-            底层表示操作数::局部变量(idx) => { self.代码段.push(0x04); self.代码段.extend_from_slice(&(*idx as u16).to_le_bytes()); }
-            底层表示操作数::全局变量(idx) => { self.代码段.push(0x09); self.代码段.extend_from_slice(&(*idx as u16).to_le_bytes()); }
-            底层表示操作数::字符串常量(idx) => { self.代码段.push(0x03); self.代码段.extend_from_slice(&(*idx as u16).to_le_bytes()); }
-            底层表示操作数::函数引用(idx) => { self.代码段.push(0x07); self.代码段.extend_from_slice(&(*idx as u16).to_le_bytes()); }
+            底层表示操作数::常量(idx) => { self.代码段.push(0x03); self.代码段.extend_from_slice(&(*idx as u32).to_le_bytes()); }
+            底层表示操作数::局部变量(idx) => { self.代码段.push(0x04); self.代码段.extend_from_slice(&(*idx as u32).to_le_bytes()); }
+            底层表示操作数::全局变量(idx) => { self.代码段.push(0x09); self.代码段.extend_from_slice(&(*idx as u32).to_le_bytes()); }
+            底层表示操作数::字符串常量(idx) => { self.代码段.push(0x03); self.代码段.extend_from_slice(&(*idx as u32).to_le_bytes()); }
+            底层表示操作数::函数引用(idx) => { self.代码段.push(0x07); self.代码段.extend_from_slice(&(*idx as u32).to_le_bytes()); }
             底层表示操作数::立即逻辑(true) => { self.代码段.push(0x05); }
             底层表示操作数::立即逻辑(false) => { self.代码段.push(0x06); }
             底层表示操作数::立即空值 => { self.代码段.push(0x08); }
@@ -626,9 +616,9 @@ impl 字节码生成器 {
         }
     }
 
-    fn 插入字符串(&mut self, 文本: &str) -> u16 {
+    fn 插入字符串(&mut self, 文本: &str) -> u32 {
         if let Some(&索引) = self.字符串表.get(文本) { 索引 }
-        else { let 索引 = self.字符串表.len() as u16; self.字符串表.insert(文本.to_string(), 索引); 索引 }
+        else { let 索引 = self.字符串表.len() as u32; self.字符串表.insert(文本.to_string(), 索引); 索引 }
     }
 
     fn 序列化(&self, 模块: &底层表示模块) -> Vec<u8> {
@@ -644,18 +634,18 @@ impl 字节码生成器 {
         模块名.push(0);
         缓冲.extend_from_slice(&模块名);
         let 常量池偏移 = 缓冲.len() as u32;
-        缓冲.extend_from_slice(&(self.常量池.len() as u16).to_le_bytes());
+        缓冲.extend_from_slice(&(self.常量池.len() as u32).to_le_bytes());
         for 常量 in &self.常量池 {
             match 常量 {
                 常量条目::整数(v) => { 缓冲.push(0x01); 缓冲.extend_from_slice(&v.to_le_bytes()); }
                 常量条目::小数(v) => { 缓冲.push(0x02); 缓冲.extend_from_slice(&v.to_le_bytes()); }
-                常量条目::文本(v) => { 缓冲.push(0x03); 缓冲.extend_from_slice(&(v.len() as u16).to_le_bytes()); 缓冲.extend_from_slice(v.as_bytes()); }
+                常量条目::文本(v) => { 缓冲.push(0x03); 缓冲.extend_from_slice(&(v.len() as u32).to_le_bytes()); 缓冲.extend_from_slice(v.as_bytes()); }
                 常量条目::逻辑(v) => { 缓冲.push(if *v { 0x04 } else { 0x05 }); }
                 常量条目::空值 => { 缓冲.push(0x06); }
             }
         }
         let 函数表偏移 = 缓冲.len() as u32;
-        缓冲.extend_from_slice(&(self.函数表.len() as u16).to_le_bytes());
+        缓冲.extend_from_slice(&(self.函数表.len() as u32).to_le_bytes());
         for 函数 in &self.函数表 {
             缓冲.extend_from_slice(&函数.名称索引.to_le_bytes());
             缓冲.extend_from_slice(&函数.参数数量.to_le_bytes());
@@ -665,7 +655,7 @@ impl 字节码生成器 {
             缓冲.extend_from_slice(&函数.代码长度.to_le_bytes());
         }
         let 调试信息偏移 = 缓冲.len() as u32;
-        缓冲.extend_from_slice(&(self.调试信息.len() as u16).to_le_bytes());
+        缓冲.extend_from_slice(&(self.调试信息.len() as u32).to_le_bytes());
         for (偏移, 行号, 列号) in &self.调试信息 {
             缓冲.extend_from_slice(&偏移.to_le_bytes());
             缓冲.extend_from_slice(&行号.to_le_bytes());
@@ -674,11 +664,11 @@ impl 字节码生成器 {
         let 代码段偏移 = 缓冲.len() as u32;
         缓冲.extend_from_slice(&self.代码段);
         // 🆕 V4 异常表段（代码段之后）：每函数（与 函数表 同序）异常条目——
-        // 记录数 u16，每条 (块起始偏移 u32, 类别 u8(1捕获/2收尾), 目标块偏移 u32)。
+        // 记录数 u32，每条 (块起始偏移 u32, 类别 u8(1捕获/2收尾), 目标块偏移 u32)。
         let 异常表偏移 = 缓冲.len() as u32;
-        缓冲.extend_from_slice(&(self.函数异常表.len() as u16).to_le_bytes());
+        缓冲.extend_from_slice(&(self.函数异常表.len() as u32).to_le_bytes());
         for 条目 in &self.函数异常表 {
-            缓冲.extend_from_slice(&(条目.len() as u16).to_le_bytes());
+            缓冲.extend_from_slice(&(条目.len() as u32).to_le_bytes());
             for (起, 类, 目) in 条目 {
                 缓冲.extend_from_slice(&起.to_le_bytes());
                 缓冲.push(*类);
@@ -689,9 +679,9 @@ impl 字节码生成器 {
         //   ⚠ 顺序**必须与 函数表 同序**（两者都由 `模块.函数列表` 顺序生成，见 `生成`）。
         //   直接取自 `模块.函数列表[i].拥有型槽索引`（前端降级时固化）⇒ **不依赖跨表按名/按序查**。
         let 拥有型槽段偏移 = 缓冲.len() as u32;
-        缓冲.extend_from_slice(&(模块.函数列表.len() as u16).to_le_bytes());
+        缓冲.extend_from_slice(&(模块.函数列表.len() as u32).to_le_bytes());
         for 函数 in &模块.函数列表 {
-            缓冲.extend_from_slice(&(函数.拥有型槽索引.len() as u16).to_le_bytes());
+            缓冲.extend_from_slice(&(函数.拥有型槽索引.len() as u32).to_le_bytes());
             for 槽 in &函数.拥有型槽索引 {
                 缓冲.extend_from_slice(&(*槽 as u32).to_le_bytes());
             }

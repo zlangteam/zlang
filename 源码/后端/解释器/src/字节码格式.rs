@@ -5,7 +5,7 @@
 use std::io::{Read, Write, Result as IoResult};
 
 pub const 魔数: u32 = 0x43534C42;
-pub const 当前主版本: u16 = 5;  // V5: 新增「拥有型槽段」（统一帧契约 UFC 释放侧元数据：每函数的拥有型槽索引）
+pub const 当前主版本: u16 = 7;  // V7: 所有数量/长度/索引 u16→u32（解除单函数 64KB 等全部定宽上限）
 pub const 当前次版本: u16 = 0;
 
 #[derive(Debug, Clone)]

@@ -341,7 +341,7 @@ pub struct 虚拟机 {
 
     pub 代码: Vec<u8>,
 
-    pub 调试信息: Vec<(u16, u32, u16)>,    // (代码段偏移, 行号, 列号) 全局调试表，异常位置反查
+    pub 调试信息: Vec<(u32, u32, u16)>,    // (代码段偏移, 行号, 列号) 全局调试表，异常位置反查
 
     pub 模块路径: String,                  // 源文件路径（来自字节码模块名），异常位置统一前缀
 
@@ -514,9 +514,9 @@ pub struct 函数元数据 {
 
     pub 名称: String,
 
-    pub 参数数量: u16,
+    pub 参数数量: u32,
 
-    pub 局部变量数量: u16,
+    pub 局部变量数量: u32,
 
     pub 代码偏移: u32,
 
@@ -809,9 +809,9 @@ impl 虚拟机 {
 
         if 常量池偏移 < 函数表偏移 {
 
-            let 数量 = u16::from_le_bytes([字节码[常量池偏移], 字节码[常量池偏移+1]]) as usize;
+            let 数量 = u32::from_le_bytes([字节码[常量池偏移], 字节码[常量池偏移+1], 字节码[常量池偏移+2], 字节码[常量池偏移+3]]) as usize;
 
-            let mut pos = 常量池偏移 + 2;
+            let mut pos = 常量池偏移 + 4;
 
             for _ in 0..数量 {
 
@@ -832,17 +832,17 @@ impl 虚拟机 {
                     //   不立即 `堆分配`（**未使用的常量不再产生堆对象**）⇒ 与编译模式"按使用物化"同构 ✓
                     //   物化时机 = 首次经操作数 `0x03` 读取（见 `取常量池值`），物化后**写回本项**缓存 ✓
                     0x03 => {
-                        let len = u16::from_le_bytes([字节码[pos+1], 字节码[pos+2]]) as usize;
-                        if pos + 3 + len <= self.原始字节码.len() {
+                        let len = u32::from_le_bytes([字节码[pos+1], 字节码[pos+2], 字节码[pos+3], 字节码[pos+4]]) as usize;
+                        if pos + 5 + len <= self.原始字节码.len() {
                             let 基址 = self.原始字节码.as_ptr() as usize;
-                            self.常量池.push(常量池项::惰性文本 { 地址: 基址 + pos + 3, 长度: len });
+                            self.常量池.push(常量池项::惰性文本 { 地址: 基址 + pos + 5, 长度: len });
                         } else {
                             // 越界防御（实践不触发）：立即物化为**拥有副本**（与旧行为一致，不损正确性）
-                            let s = String::from_utf8_lossy(&字节码[pos+3..pos+3+len]).to_string();
+                            let s = String::from_utf8_lossy(&字节码[pos+5..pos+5+len]).to_string();
                             let id = 堆分配(堆数据::文本(s));
                             self.常量池.push(常量池项::值(运行时值::句柄(id)));
                         }
-                        pos += 3+len;
+                        pos += 5+len;
                     }
 
                     0x04 => { self.常量池.push(常量池项::值(运行时值::逻辑(true))); pos += 1; }
@@ -863,29 +863,29 @@ impl 虚拟机 {
 
         if 函数表偏移 < 代码段偏移 {
 
-            let 数量 = u16::from_le_bytes([字节码[函数表偏移], 字节码[函数表偏移+1]]) as usize;
+            let 数量 = u32::from_le_bytes([字节码[函数表偏移], 字节码[函数表偏移+1], 字节码[函数表偏移+2], 字节码[函数表偏移+3]]) as usize;
 
-            let mut pos = 函数表偏移 + 2;
+            let mut pos = 函数表偏移 + 4;
 
             for _ in 0..数量 {
 
-                if pos + 14 > 字节码.len() { return self; }
+                if pos + 24 > 字节码.len() { return self; }
 
-                let 名称索引 = u16::from_le_bytes([字节码[pos], 字节码[pos+1]]);
+                let 名称索引 = u32::from_le_bytes([字节码[pos], 字节码[pos+1], 字节码[pos+2], 字节码[pos+3]]);
 
-                let 参数数量 = u16::from_le_bytes([字节码[pos+2], 字节码[pos+3]]);
+                let 参数数量 = u32::from_le_bytes([字节码[pos+4], 字节码[pos+5], 字节码[pos+6], 字节码[pos+7]]);
 
-                let 局部数量 = u16::from_le_bytes([字节码[pos+4], 字节码[pos+5]]);
+                let 局部数量 = u32::from_le_bytes([字节码[pos+8], 字节码[pos+9], 字节码[pos+10], 字节码[pos+11]]);
 
-                let _块数 = u16::from_le_bytes([字节码[pos+6], 字节码[pos+7]]);
+                let _块数 = u32::from_le_bytes([字节码[pos+12], 字节码[pos+13], 字节码[pos+14], 字节码[pos+15]]);
 
-                let 偏移 = u32::from_le_bytes([字节码[pos+8], 字节码[pos+9], 字节码[pos+10], 字节码[pos+11]]);
+                let 偏移 = u32::from_le_bytes([字节码[pos+16], 字节码[pos+17], 字节码[pos+18], 字节码[pos+19]]);
 
-                let 长度 = u16::from_le_bytes([字节码[pos+12], 字节码[pos+13]]) as u32;
+                let 长度 = u32::from_le_bytes([字节码[pos+20], 字节码[pos+21], 字节码[pos+22], 字节码[pos+23]]);
 
                 self.函数表.push(函数元数据 { 名称: format!("f{}", 名称索引), 参数数量, 局部变量数量: 局部数量, 代码偏移: 偏移, 代码长度: 长度, 拥有型槽索引: Vec::new() });
 
-                pos += 14;
+                pos += 24;
 
             }
 
@@ -893,13 +893,13 @@ impl 虚拟机 {
 
         // 🆕 V5：解析「拥有型槽段」（异常表段之后）⇒ 填进 函数元数据.拥有型槽索引（与函数表同序）。
         //   ⚠ 不依赖任何跨表按名/按序查（函数表名是合成名 `fNN`，且多模块降级会累积外部序表 ⇒ 不可靠）。
-        if 拥有型槽段偏移 > 0 && 拥有型槽段偏移 + 2 <= 字节码.len() {
-            let 数量 = u16::from_le_bytes([字节码[拥有型槽段偏移], 字节码[拥有型槽段偏移 + 1]]) as usize;
-            let mut 位 = 拥有型槽段偏移 + 2;
+        if 拥有型槽段偏移 > 0 && 拥有型槽段偏移 + 4 <= 字节码.len() {
+            let 数量 = u32::from_le_bytes([字节码[拥有型槽段偏移], 字节码[拥有型槽段偏移 + 1], 字节码[拥有型槽段偏移 + 2], 字节码[拥有型槽段偏移 + 3]]) as usize;
+            let mut 位 = 拥有型槽段偏移 + 4;
             for i in 0..数量 {
-                if 位 + 2 > 字节码.len() { break; }
-                let 个数 = u16::from_le_bytes([字节码[位], 字节码[位 + 1]]) as usize;
-                位 += 2;
+                if 位 + 4 > 字节码.len() { break; }
+                let 个数 = u32::from_le_bytes([字节码[位], 字节码[位 + 1], 字节码[位 + 2], 字节码[位 + 3]]) as usize;
+                位 += 4;
                 let mut 清单: Vec<usize> = Vec::with_capacity(个数);
                 for _ in 0..个数 {
                     if 位 + 4 > 字节码.len() { break; }
@@ -924,26 +924,26 @@ impl 虚拟机 {
 
         // 解析调试信息表：(代码段偏移, 行号, 列号)，供解释器按 IP 反查源码位置
         if 调试信息偏移 < 字节码.len() {
-            let 数量 = u16::from_le_bytes([字节码[调试信息偏移], 字节码[调试信息偏移+1]]) as usize;
-            let mut pos = 调试信息偏移 + 2;
+            let 数量 = u32::from_le_bytes([字节码[调试信息偏移], 字节码[调试信息偏移+1], 字节码[调试信息偏移+2], 字节码[调试信息偏移+3]]) as usize;
+            let mut pos = 调试信息偏移 + 4;
             for _ in 0..数量 {
-                if pos + 8 > 字节码.len() { break; }
-                let 偏移 = u16::from_le_bytes([字节码[pos], 字节码[pos+1]]);
-                let 行号 = u32::from_le_bytes([字节码[pos+2], 字节码[pos+3], 字节码[pos+4], 字节码[pos+5]]);
-                let 列号 = u16::from_le_bytes([字节码[pos+6], 字节码[pos+7]]);
+                if pos + 10 > 字节码.len() { break; }
+                let 偏移 = u32::from_le_bytes([字节码[pos], 字节码[pos+1], 字节码[pos+2], 字节码[pos+3]]);
+                let 行号 = u32::from_le_bytes([字节码[pos+4], 字节码[pos+5], 字节码[pos+6], 字节码[pos+7]]);
+                let 列号 = u16::from_le_bytes([字节码[pos+8], 字节码[pos+9]]);
                 self.调试信息.push((偏移, 行号, 列号));
-                pos += 8;
+                pos += 10;
             }
         }
 
         // 🆕 V4 方案B S2a：解析异常表段（每函数与 函数表 同序；条目 (块起始偏移, 类别 1捕获/2收尾, 目标块偏移)）。
-        if 异常表偏移 > 0 && 异常表偏移 + 2 <= 字节码.len() {
-            let 函数数量 = u16::from_le_bytes([字节码[异常表偏移], 字节码[异常表偏移+1]]) as usize;
-            let mut pos = 异常表偏移 + 2;
+        if 异常表偏移 > 0 && 异常表偏移 + 4 <= 字节码.len() {
+            let 函数数量 = u32::from_le_bytes([字节码[异常表偏移], 字节码[异常表偏移+1], 字节码[异常表偏移+2], 字节码[异常表偏移+3]]) as usize;
+            let mut pos = 异常表偏移 + 4;
             for _ in 0..函数数量 {
-                if pos + 2 > 字节码.len() { break; }
-                let 条目数 = u16::from_le_bytes([字节码[pos], 字节码[pos+1]]) as usize;
-                pos += 2;
+                if pos + 4 > 字节码.len() { break; }
+                let 条目数 = u32::from_le_bytes([字节码[pos], 字节码[pos+1], 字节码[pos+2], 字节码[pos+3]]) as usize;
+                pos += 4;
                 let mut 本函数表: Vec<(u32, u8, u32)> = Vec::new();
                 for _ in 0..条目数 {
                     if pos + 9 > 字节码.len() { break; }
@@ -1439,21 +1439,21 @@ impl 虚拟机 {
 
                 字节码格式::操作码::跳转 => {
 
-                    self.指令指针 = self.读u16() as usize;
+                    self.指令指针 = self.读u32() as usize;
 
                 }
 
                 字节码格式::操作码::条件跳转 => { self.执行条件跳转寄存器(); }
 
                 字节码格式::操作码::切换 => {
-                    // ⚡双模式⚡ 枚举匹配 switch：读值(比较整数载荷) → 遍历分支表(分支值,目标) → 命中则跳转, 否则跳默认分支
+                    // ⚡双模式⚡ 枚举匹配 switch：读值(比较整数载荷) → 遍历分支表(分支值,目标 u32) → 命中则跳转, 否则跳默认分支
                     let 值 = self.读带标记操作数();
-                    let 分支数 = self.读u16() as usize;
+                    let 分支数 = self.读u32() as usize;
                     let 载荷值 = 值.整数;
                     let mut 已跳转 = false;
                     for _ in 0..分支数 {
                         let 分支值 = self.读i64();
-                        let 目标 = self.读u16() as usize;
+                        let 目标 = self.读u32() as usize;
                         if 分支值 == 载荷值 {
                             self.指令指针 = 目标;
                             已跳转 = true;
@@ -1461,7 +1461,7 @@ impl 虚拟机 {
                         }
                     }
                     if !已跳转 {
-                        self.指令指针 = self.读u16() as usize;
+                        self.指令指针 = self.读u32() as usize;
                     }
                 }
 
@@ -1473,7 +1473,7 @@ impl 虚拟机 {
 
                 字节码格式::操作码::外部调用 => {
 
-                    let 函数索引 = self.读u16() as usize;
+                    let 函数索引 = self.读u32() as usize;
 
                     let 参数个数 = self.代码[self.指令指针]; self.指令指针 += 1;
 
@@ -2235,9 +2235,9 @@ impl 虚拟机 {
 
     fn 处理创建闭包寄存器(&mut self) {
 
-        // 编码: 0xE2 func_idx(u16) capture_count(u8) dest(operand) capt1(operand)...captN(operand)
+        // 编码: 0xE2 func_idx(u32) capture_count(u8) dest(operand) capt1(operand)...captN(operand)
 
-        let 函数索引 = self.读u16() as usize;
+        let 函数索引 = self.读u32() as usize;
 
         let 捕获数量 = self.代码[self.指令指针]; self.指令指针 += 1;
 
@@ -2334,7 +2334,7 @@ impl 虚拟机 {
 
         // ⚡双模式⚡ 函数引用索引归一：普通函数引用为 0 基真实索引；
         // 并发任务 thunk 等场景以 200 偏移发出，此处统一归一（与并发执行器一致）。
-        let fi = if func_idx >= frontend::底层表示::模块结构::用户函数索引基址 && func_idx < 65535 { func_idx - frontend::底层表示::模块结构::用户函数索引基址 } else { func_idx };
+        let fi = if func_idx >= frontend::底层表示::模块结构::用户函数索引基址 { func_idx - frontend::底层表示::模块结构::用户函数索引基址 } else { func_idx };
 
         if fi < self.函数表.len() {
 
@@ -2393,9 +2393,9 @@ impl 虚拟机 {
 
         match tag {
 
-            0x04 => { let idx = self.读u16() as usize + self.局部变量基址; 操作数源::寄存器(idx) }
+            0x04 => { let idx = self.读u32() as usize + self.局部变量基址; 操作数源::寄存器(idx) }
 
-            0x09 => { let idx = self.读u16() as usize; 操作数源::全局寄存器(idx) }
+            0x09 => { let idx = self.读u32() as usize; 操作数源::全局寄存器(idx) }
 
             0x01 => 操作数源::立即值(运行时值::整数(self.读i64())),
 
@@ -2406,13 +2406,13 @@ impl 虚拟机 {
 
             0x02 => 操作数源::立即值(运行时值::小数(self.读f64())),
 
-            0x03 => { let i = self.读u16() as usize; 操作数源::立即值(self.取常量池值(i)) },
+            0x03 => { let i = self.读u32() as usize; 操作数源::立即值(self.取常量池值(i)) },
 
             0x05 => 操作数源::立即值(运行时值::逻辑(true)),
 
             0x06 => 操作数源::立即值(运行时值::逻辑(false)),
 
-            0x07 => { let idx = self.读u16() as usize; 操作数源::立即值(运行时值::函数指针(idx)) },
+            0x07 => { let idx = self.读u32() as usize; 操作数源::立即值(运行时值::函数指针(idx)) },
 
             0x08 => 操作数源::立即值(运行时值::空值()),
 
@@ -2631,9 +2631,9 @@ impl 虚拟机 {
 
         let cond = self.读带标记操作数();
 
-        let 真 = self.读u16() as usize;
+        let 真 = self.读u32() as usize;
 
-        let 假 = self.读u16() as usize;
+        let 假 = self.读u32() as usize;
 
         self.指令指针 = if self.逻辑(&cond) { 真 } else { 假 };
 
@@ -2651,7 +2651,7 @@ impl 虚拟机 {
 
     fn 处理调用寄存器(&mut self) {
 
-        let 函数索引 = self.读u16() as usize;
+        let 函数索引 = self.读u32() as usize;
 
         let 参数个数 = self.代码[self.指令指针]; self.指令指针 += 1;
 
@@ -2793,7 +2793,7 @@ impl 虚拟机 {
 
             self.写结果(&dest, result);
 
-            } else if 函数索引 >= frontend::底层表示::模块结构::用户函数索引基址 && 函数索引 < 65535 {
+            } else if 函数索引 >= frontend::底层表示::模块结构::用户函数索引基址 {
 
                 let func_idx = 函数索引 - frontend::底层表示::模块结构::用户函数索引基址;
 
@@ -3102,7 +3102,7 @@ impl 虚拟机 {
 
 
 
-    pub(crate) fn 读u16(&mut self) -> u16 { let b = [self.代码[self.指令指针], self.代码[self.指令指针 + 1]]; self.指令指针 += 2; u16::from_le_bytes(b) }
+    pub(crate) fn 读u32(&mut self) -> u32 { let b = [self.代码[self.指令指针], self.代码[self.指令指针 + 1], self.代码[self.指令指针 + 2], self.代码[self.指令指针 + 3]]; self.指令指针 += 4; u32::from_le_bytes(b) }
 
     pub(crate) fn 读i64(&mut self) -> i64 { let b: [u8;8] = self.代码[self.指令指针..self.指令指针+8].try_into().unwrap(); self.指令指针 += 8; i64::from_le_bytes(b) }
 
