@@ -141,6 +141,16 @@ pub struct 编译器 {
     /// 闭包/匿名任务 thunk 缓存（键=任务参数数，值=闭包任务 thunk 的 FuncId）
     /// 编译模式 任务启动 遇闭包操作数时据此生成 CALL 160 参数字段。
     pub 闭包任务thunk映射: HashMap<usize, FuncId>,
+    /// 函数内可复用的临时缓冲栈槽池（键=槽位序号，值=(栈槽, 已分配字节数)）。
+    /// 运行时调用的输入/输出缓冲只在单条 LIR 指令内使用；每条指令开始时游标归零，
+    /// 按槽位序号复用，避免大函数每行新建 3 个栈槽导致栈帧膨胀到 MB 级。
+    pub 缓冲槽池: Vec<(cranelift_codegen::ir::StackSlot, u32)>,
+    /// 当前 LIR 指令已用到的缓冲槽序号（`翻译指令` 入口归零）。
+    pub 缓冲槽游标: usize,
+    /// 当前函数是否启用「静态已知整数特化」（单基本块、仅加载/存储/加/减/乘，保守关闭）。
+    pub 静态整数特化: bool,
+    /// 当前函数中由静态类型与已翻译指令可证实一定为整数标签的局部变量索引。
+    pub 静态已知整数: HashSet<usize>,
 }
 
 impl 编译器 {
@@ -195,6 +205,10 @@ impl 编译器 {
             字符串常量偏移: HashMap::new(),
             字符串常量数据标识: None,
             字符串常量全局值: None,
+            缓冲槽池: Vec::new(),
+            缓冲槽游标: 0,
+            静态整数特化: false,
+            静态已知整数: HashSet::new(),
         }
     }
 
@@ -206,6 +220,17 @@ impl 编译器 {
         let triple = Triple::host();
         let mut flag_builder = settings::builder();
         flag_builder.set("opt_level", "none").unwrap();
+        // IR 校验器（enable_verifier）只做 IR 合法性诊断，不改变生成代码的语义，
+        // 但在 Cranelift 中对超大函数呈超线性开销（实测 8000 行单函数 define_function 18.8s → 3.6s）。
+        // 与常见编译器一致：默认关闭；单元测试（cfg!(test)）与显式环境变量 智语言_校验IR=1
+        // 保留开启，作为开发期/契约测试的 IR 兜底检查。
+        let 启用校验 = cfg!(test)
+            || std::env::var_os("智语言_校验IR")
+                .map(|v| v.to_string_lossy() != "0")
+                .unwrap_or(false);
+        if !启用校验 {
+            flag_builder.set("enable_verifier", "false").unwrap();
+        }
         // 栈探测：栈帧超过一页的函数，入口处逐页触碰栈。Windows 的栈靠「守护页」逐页提交，
         // 一步跨过守护页去访问更低的地址会直接触发访问冲突——大函数（一个 启动程序 里上百个
         // 临时值）一进入就崩溃且没有任何输出（持续集成 windows-latest 实测 32 个用例如此）。

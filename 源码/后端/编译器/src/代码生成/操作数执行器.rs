@@ -281,8 +281,30 @@ impl 编译器 {
     pub(crate) fn 分配缓冲(&mut self, 构建器: &mut FunctionBuilder, _模块: &mut ObjectModule, 大小: i64) -> Result<cranelift_codegen::ir::Value, String> {
         use cranelift_codegen::ir::{StackSlotData, StackSlotKind};
         let 字节 = if 大小 <= 0 { 8 } else { 大小 as u32 };
-        // 对齐 8 字节（align_shift = 3），与原 `智语言分配内存` 的对齐一致
-        let 槽 = 构建器.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 字节, 3));
+        // 对齐 8 字节（align_shift = 3），与原 `智语言分配内存` 的对齐一致。
+        let 对齐字节 = 字节.saturating_add(7) & !7u32;
+        // 按 LIR 指令复用栈槽：游标在每条 `翻译指令` 入口归零。
+        // 指令内同步运行时调用的输入/输出缓冲只在本次调用期间被读写；
+        // 指令结束即失效，下一条指令可复用同一栈槽，避免大函数每行新建 3 个槽位。
+        let 序号 = self.缓冲槽游标;
+        self.缓冲槽游标 = 序号.saturating_add(1);
+        let 槽 = match self.缓冲槽池.get(序号).copied() {
+            Some((已有槽, 已有大小)) if 已有大小 >= 对齐字节 => 已有槽,
+            Some(_) => {
+                let 新槽 = 构建器.create_sized_stack_slot(StackSlotData::new(
+                    StackSlotKind::ExplicitSlot, 对齐字节, 3,
+                ));
+                self.缓冲槽池[序号] = (新槽, 对齐字节);
+                新槽
+            }
+            None => {
+                let 新槽 = 构建器.create_sized_stack_slot(StackSlotData::new(
+                    StackSlotKind::ExplicitSlot, 对齐字节, 3,
+                ));
+                self.缓冲槽池.push((新槽, 对齐字节));
+                新槽
+            }
+        };
         Ok(构建器.ins().stack_addr(types::I64, 槽, 0))
     }
 
