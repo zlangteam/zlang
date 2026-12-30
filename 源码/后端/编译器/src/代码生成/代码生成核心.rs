@@ -220,6 +220,12 @@ impl 编译器 {
     }
 
     pub fn 编译模块(&mut self, 底层表示模块: &底层表示模块) -> Result<PathBuf, String> {
+        // ⚡双模式⚡ 内联优化（仅编译模式）：把叶子小函数展开到直接调用点，消除函数调用开销。
+        // 克隆模块副本做变换，后续翻译全部使用优化后的副本（shadow 原参数，下方代码零改动）。
+        let mut 优化模块 = 底层表示模块.clone();
+        crate::内联优化::内联小函数(&mut 优化模块);
+        let 底层表示模块 = &优化模块;
+
         self.异常位置表.clear();
         let triple = Triple::host();
         let mut flag_builder = settings::builder();
