@@ -54,13 +54,24 @@ fn main() {
     if !产出源.exists() {
         eprintln!("[错误] 没有 release 产出目录：{}", 产出源.display());
         eprintln!("       发布必须使用 release 产物（debug 会泄漏构建路径且行为不同）。");
-        eprintln!("       请先执行（仓库根，离线加 --offline）：");
-        eprintln!("         构建发布：python 测试/3测试脚本/构建发布.py   （release + 路径脱敏）");
-        eprintln!("       或手工：");
-        eprintln!("         cargo build --release -p basic_functions --target-dir 产出");
-        eprintln!("         cargo build --release --bin 智语言 --bin 智语言开发套件 --bin 产出发布 \\");
-        eprintln!("                     --bin 智语言安装程序 --bin 智语言-编辑器服务 --target-dir 产出");
+        eprintln!("       请在仓库根执行（无网络时加 --offline）：");
+        eprintln!("         cargo build --release --offline");
+        eprintln!("         cargo build --release --offline -p editor_service --bin 智语言-编辑器服务");
+        eprintln!("         cargo run --release --offline --bin 产出发布");
+        eprintln!("       （构建前设置 RUSTFLAGS 的 --remap-path-prefix，见 文档/开发文档/开发套件构建发布指南.md）");
         std::process::exit(2);
+    }
+
+    // ==== 发布安全：base.lib 路径脱敏 + 产出路径残留自检（由打包器在本进程内完成，不依赖外部脚本）====
+    let 库名 = format!("{}base{}", base::平台::库前缀(), base::平台::库后缀());
+    let 库源 = 产出源.join(&库名);
+    if 脱敏静态库(&库源) != 0 {
+        std::process::exit(1);
+    }
+    if 自检发布产物(&产出源, &库名, &仓库根) != 0 {
+        eprintln!("[错误] 发布产物仍含本机绝对路径，拒绝打包。");
+        eprintln!("       请按 文档/开发文档/开发套件构建发布指南.md 设置 RUSTFLAGS 的 --remap-path-prefix 后重建。");
+        std::process::exit(1);
     }
 
     eprintln!("=== 打包: {} → 发布/版本{}/ ===", 包名, 开发套件版本号);
@@ -106,11 +117,6 @@ fn main() {
     } else {
         eprintln!("  [跳过] {} 不存在", 引导名);
     }
-
-    // 运行时静态库与指纹的位置（安装包/ 与 版本目录/执行文件/ 两处都要放，故提前定义）
-    let 库名 = format!("{}base{}", base::平台::库前缀(), base::平台::库后缀());
-    let 基础产出 = 仓库根.join("产出").join("release");
-    let 库源 = 基础产出.join(&库名);
 
     // ==== 工具包本体（执行文件） ====
     let 工具包源 = 产出源.join(&工具包名);
@@ -399,6 +405,222 @@ fn 探测仓库根() -> PathBuf {
     }
     // 回退：当前目录
     env::current_dir().unwrap_or_default()
+}
+
+// ---------- 发布安全：路径脱敏与自检（纯 Rust 内建，不依赖外部脚本） ----------
+
+/// 等长填充：把中性串调整到恰好 原长 字节（不足用 `/` 补齐，超长截断）。
+fn 等长填充(期望: &[u8], 原长: usize) -> Vec<u8> {
+    if 期望.len() >= 原长 {
+        期望[..原长].to_vec()
+    } else {
+        let mut v = 期望.to_vec();
+        v.resize(原长, b'/');
+        v
+    }
+}
+
+/// 把 `X:\Users\<名>` 里的用户名为等长 `u`（保留盘符与 `Users` 前缀）。
+fn 脱敏用户路径(数据: &[u8], 次数: &mut usize) -> Vec<u8> {
+    let mut 结果 = 数据.to_vec();
+    let n = 结果.len();
+    let mut i = 0usize;
+    while i + 9 < n {
+        let 是盘符 = 结果[i].is_ascii_alphabetic() && 结果[i + 1] == b':';
+        let 是分隔 = 结果[i + 2] == b'\\' || 结果[i + 2] == b'/';
+        if 是盘符
+            && 是分隔
+            && &结果[i + 3..i + 8] == b"Users"
+            && (结果[i + 8] == b'\\' || 结果[i + 8] == b'/')
+        {
+            let 名起 = i + 9;
+            let mut 名止 = 名起;
+            while 名止 < n
+                && (结果[名止].is_ascii_alphanumeric()
+                    || matches!(结果[名止], b'_' | b'.' | b'-'))
+            {
+                名止 += 1;
+            }
+            if 名止 > 名起 {
+                for b in &mut 结果[名起..名止] {
+                    *b = b'u';
+                }
+                *次数 += 1;
+                i = 名止;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    结果
+}
+
+/// 对 `产出/release/base.lib` 中 C 工具链/上游预生成对象带入的本机绝对路径做**等长字节替换**。
+/// 返回 0=成功/跳过，1=失败。
+fn 脱敏静态库(库源: &Path) -> i32 {
+    if !库源.is_file() {
+        eprintln!("  [跳过] 没有 {}（未构建 base）", 库源.display());
+        return 0;
+    }
+    let mut 数据 = match fs::read(库源) {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("[错误] 读取 {} 失败: {}", 库源.display(), e);
+            return 1;
+        }
+    };
+    let 原长 = 数据.len();
+    let mut 次数 = 0usize;
+
+    数据 = 脱敏用户路径(&数据, &mut 次数);
+
+    let 根 = 探测仓库根();
+    let 根串 = 根.to_string_lossy().to_string();
+    for 前缀 in [
+        根串.as_bytes().to_vec(),
+        根串.replace('\\', "/").into_bytes(),
+    ] {
+        if 前缀.is_empty() || 前缀.len() > 数据.len() {
+            continue;
+        }
+        let 中性 = 等长填充(b"/zhilang", 前缀.len());
+        if 数据.windows(前缀.len()).any(|w| w == 前缀.as_slice()) {
+            let mut 新 = Vec::with_capacity(数据.len());
+            let mut i = 0usize;
+            while i < 数据.len() {
+                if 数据[i..].starts_with(&前缀) {
+                    新.extend_from_slice(&中性);
+                    i += 前缀.len();
+                    次数 += 1;
+                } else {
+                    新.push(数据[i]);
+                    i += 1;
+                }
+            }
+            数据 = 新;
+        }
+    }
+
+    if 数据.len() != 原长 {
+        eprintln!(
+            "[错误] {} 脱敏后长度变化（{} → {}），拒绝写回",
+            库源.display(),
+            原长,
+            数据.len()
+        );
+        return 1;
+    }
+    if let Err(e) = fs::write(库源, &数据) {
+        eprintln!("[错误] 写回 {} 失败: {}", 库源.display(), e);
+        return 1;
+    }
+    eprintln!(
+        "  [脱敏] {} 完成：{} 处等长替换（大小不变 {:.1}MB）",
+        库源
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_default(),
+        次数,
+        原长 as f64 / 1048576.0
+    );
+    0
+}
+
+/// 需要自检的本机敏感片段（UTF-8 与 UTF-16LE 两种编码都查）。
+fn 敏感片段(仓库根: &Path) -> Vec<Vec<u8>> {
+    let 家 = env::var("USERPROFILE")
+        .or_else(|_| env::var("HOME"))
+        .unwrap_or_default();
+    let 用户名 = Path::new(&家)
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let 根串 = 仓库根.to_string_lossy().to_string();
+    let mut 文本: Vec<String> = Vec::new();
+    if !用户名.is_empty() {
+        文本.push(format!("C:\\Users\\{}", 用户名));
+        文本.push(format!("C:/Users/{}", 用户名));
+        文本.push(format!("\\Users\\{}", 用户名));
+        文本.push(format!("/Users/{}", 用户名));
+    }
+    文本.push("产出\\debug".to_string());
+    if !根串.is_empty() {
+        文本.push(根串.clone());
+        文本.push(根串.replace('\\', "/"));
+    }
+    let mut 结果: Vec<Vec<u8>> = Vec::new();
+    for t in 文本 {
+        if t.is_empty() {
+            continue;
+        }
+        let u8s = t.as_bytes().to_vec();
+        if !结果.contains(&u8s) {
+            结果.push(u8s);
+        }
+        let wide: Vec<u8> = t.encode_utf16().flat_map(|c| c.to_le_bytes()).collect();
+        if !结果.contains(&wide) {
+            结果.push(wide);
+        }
+    }
+    结果
+}
+
+/// 扫描 `产出/release` 下全部 exe 与 base 静态库，确认无本机绝对路径残留。
+/// 返回失败数（0=全部通过）。
+fn 自检发布产物(产出源: &Path, 库名: &str, 仓库根: &Path) -> i32 {
+    let 片段表 = 敏感片段(仓库根);
+    let 条目 = match fs::read_dir(产出源) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("[错误] 无法读取 release 目录 {}: {}", 产出源.display(), e);
+            return 1;
+        }
+    };
+    let mut 列表: Vec<_> = 条目.flatten().collect();
+    列表.sort_by_key(|e| e.file_name());
+    let mut 检查数 = 0i32;
+    let mut 失败 = 0i32;
+    for e in 列表 {
+        let 路径 = e.path();
+        if !路径.is_file() {
+            continue;
+        }
+        let 名 = e.file_name().to_string_lossy().to_string();
+        let 小写名 = 名.to_lowercase();
+        if !(小写名.ends_with(".exe") || 名 == 库名) {
+            continue;
+        }
+        let 数据 = match fs::read(&路径) {
+            Ok(d) => d,
+            Err(_) => continue,
+        };
+        检查数 += 1;
+        let mut 命中: Vec<String> = Vec::new();
+        for 片段 in &片段表 {
+            if !片段.is_empty() && 数据.windows(片段.len()).any(|w| w == 片段.as_slice()) {
+                let 文 = String::from_utf8_lossy(片段).into_owned();
+                if !命中.contains(&文) {
+                    命中.push(文);
+                }
+            }
+        }
+        if 命中.is_empty() {
+            eprintln!(
+                "  [OK]   {} 无本机路径残留（{:.1}MB）",
+                名,
+                数据.len() as f64 / 1048576.0
+            );
+        } else {
+            失败 += 1;
+            eprintln!(
+                "[FAIL] {} 仍含敏感路径：{}",
+                名,
+                命中.iter().take(4).cloned().collect::<Vec<_>>().join("、")
+            );
+        }
+    }
+    eprintln!("=== 路径脱敏自检：{} 个产物，失败 {} ===", 检查数, 失败);
+    失败
 }
 
 /// 递归收集目录下所有文件的 (ZIP路径, 字节内容)
