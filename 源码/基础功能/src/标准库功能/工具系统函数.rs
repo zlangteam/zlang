@@ -16,27 +16,6 @@ pub(crate) fn 处理工具(索引: usize, 参数: &[运行时值]) -> 运行时�
             let s = uuid::Uuid::new_v4().to_string();
             分配文本(s)
         }
-        标准库索引::工具_正则匹配 => {
-            let 模式 = 取文本(参数, 0);
-            let 内容 = 取文本(参数, 1);
-            let mut 缓存 = super::正则缓存.lock().unwrap();
-            let 结果 = if let Some(re) = 缓存.get(&模式) {
-                re.find_iter(&内容).map(|m| 分配文本(m.as_str().to_string())).collect()
-            } else if let Ok(re) = Regex::new(&模式) {
-                let matches: Vec<运行时值> = re.find_iter(&内容).map(|m| 分配文本(m.as_str().to_string())).collect();
-                缓存.insert(模式, re);
-                matches
-            } else {
-                // ⚡双模式⚡: 非法正则语法 → 抛“正则语法错误”可捕获异常（此前静默返回空数组，掩盖错误）。
-                let 错误 = format!("正则表达式语法错误: {}", 模式);
-                crate::异常运行时::智语言_抛出异常(
-                    "运行时异常".as_ptr(), "运行时异常".len() as i64,
-                    错误.as_ptr(), 错误.len() as i64,
-                );
-                vec![]
-            };
-            分配数组(结果)
-        }
         标准库索引::工具_哈希算法 => {
             // 规范 5.6.3：工具.哈希算法(文本 算法, 文本 数据)
             //   算法 ∈ {"MD5", "SHA256"}，返回对应哈希的小写十六进制串。
@@ -98,6 +77,35 @@ pub(crate) fn 处理工具(索引: usize, 参数: &[运行时值]) -> 运行时�
                 String::new()
             };
             分配文本(s)
+        }
+        _ => 运行时值::空值(),
+    }
+}
+
+/// 工具_正则匹配（索引 36）独立入口：与 处理工具 分离，使不使用正则的程序不链接 regex 依赖。
+/// 语义与原 处理工具 内该分支完全一致（新增 索引 参数仅对齐分发签名）。
+pub(crate) fn 处理工具正则匹配(索引: usize, 参数: &[运行时值]) -> 运行时值 {
+    match 索引 {
+        标准库索引::工具_正则匹配 => {
+            let 模式 = 取文本(参数, 0);
+            let 内容 = 取文本(参数, 1);
+            let mut 缓存 = super::正则缓存.lock().unwrap();
+            let 结果 = if let Some(re) = 缓存.get(&模式) {
+                re.find_iter(&内容).map(|m| 分配文本(m.as_str().to_string())).collect()
+            } else if let Ok(re) = Regex::new(&模式) {
+                let matches: Vec<运行时值> = re.find_iter(&内容).map(|m| 分配文本(m.as_str().to_string())).collect();
+                缓存.insert(模式, re);
+                matches
+            } else {
+                // ⚡双模式⚡: 非法正则语法 → 抛“正则语法错误”可捕获异常（此前静默返回空数组，掩盖错误）。
+                let 错误 = format!("正则表达式语法错误: {}", 模式);
+                crate::异常运行时::智语言_抛出异常(
+                    "运行时异常".as_ptr(), "运行时异常".len() as i64,
+                    错误.as_ptr(), 错误.len() as i64,
+                );
+                vec![]
+            };
+            分配数组(结果)
         }
         _ => 运行时值::空值(),
     }

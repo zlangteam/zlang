@@ -518,6 +518,12 @@ impl 链接器 {
         #[cfg(target_os = "linux")]
         cmd.arg(format!("-Wl,-z,stack-size={}", 用户程序栈保留字节));
 
+        // 死代码剔除（与 Windows /OPT:REF 对齐）：仅保留可达的运行时函数。
+        #[cfg(target_os = "linux")]
+        cmd.arg("-Wl,--gc-sections");
+        #[cfg(target_os = "macos")]
+        cmd.arg("-Wl,-dead_strip");
+
         cmd.arg("-lm").arg("-lpthread").arg("-o").arg(输出路径);
 
         let 输出 = cmd.output().map_err(|e| format!("执行链接器失败: {}", e))?;
@@ -615,8 +621,10 @@ impl 链接器 {
         cmd.arg("/DEFAULTLIB:ncrypt");
         cmd.arg("/DEFAULTLIB:user32");
 
-        // 调试信息
-        cmd.arg("/DEBUG");
+        // 死代码剔除：显式开启 /OPT:REF /OPT:ICF，仅保留可达代码，裁掉 base.lib 中
+        // 未被引用的运行时域及其第三方依赖（网络/TLS/正则/JSON 等）。
+        cmd.arg("/OPT:REF");
+        cmd.arg("/OPT:ICF");
 
         // 放大主栈保留（见 用户程序栈保留字节 说明）：PE 默认 1MB 会在深度阈值前原生栈溢出。
         cmd.arg(format!("/STACK:{}", 用户程序栈保留字节));
@@ -624,6 +632,11 @@ impl 链接器 {
         let 输出 = cmd.output().map_err(|e| format!("执行 rust-lld 失败: {}", e))?;
 
         if 输出.status.success() {
+            // 默认不生成调试符号（未传 /DEBUG）：清理同名旧 .pdb（可能来自更早带 /DEBUG 的构建）。
+            let 符号路径 = 输出路径.with_extension("pdb");
+            if 符号路径.exists() {
+                let _ = std::fs::remove_file(&符号路径);
+            }
             Ok(())
         } else {
             let stdout = String::from_utf8_lossy(&输出.stdout);
@@ -667,6 +680,8 @@ impl 链接器 {
                 lld.arg(format!("--export-dynamic-symbol={}", 符号));
             }
         }
+        // 死代码剔除（与 MSVC /OPT:REF 对齐）：仅保留可达的运行时函数。
+        lld.arg("--gc-sections");
         // 放大主栈保留（见 用户程序栈保留字节 说明）
         lld.arg(format!("--stack={}", 用户程序栈保留字节));
         lld.arg("-o").arg(输出路径);

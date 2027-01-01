@@ -14,11 +14,19 @@ use frontend::底层表示::指令集::三地址码;
 use crate::代码生成::编译器;
 
 impl 编译器 {
-    pub(crate) fn 取系统调用函数(
+    /// ⚡按需链接⚡ 按编译期常量索引选「域 C ABI 入口」符号并声明。
+    ///
+    /// 域表唯一真相在 base（`base::系统调用域::索引所属域`），编译器不另写一份。
+    /// 未登记索引与旧 `智语言_系统调用` 的全量分发一样返回空值 ⇒ 回退核心基础域入口即可，
+    /// 不引用全量入口（否则把全部域拖进静态产物）。
+    pub(crate) fn 取域系统调用函数(
         &mut self,
         模块: &mut ObjectModule,
+        索引: usize,
     ) -> Result<FuncId, String> {
-        if let Some(fid) = self.系统调用函数标识 {
+        let 域 = base::系统调用域::索引所属域(索引).unwrap_or(base::系统调用域::调用域::核心基础);
+        let 符号 = 域.导出符号();
+        if let Some(&fid) = self.域系统调用函数缓存.get(符号) {
             return Ok(fid);
         }
         let mut 签名 = Signature::new(CallConv::triple_default(&Triple::host()));
@@ -27,9 +35,9 @@ impl 编译器 {
         签名.params.push(AbiParam::new(types::I64));
         签名.params.push(AbiParam::new(types::I64));
         let fid = 模块
-            .declare_function("智语言_系统调用", Linkage::Import, &签名)
-            .map_err(|e| format!("声明系统调用函数失败: {}", e))?;
-        self.系统调用函数标识 = Some(fid);
+            .declare_function(符号, Linkage::Import, &签名)
+            .map_err(|e| format!("声明按域系统调用函数 {} 失败: {}", 符号, e))?;
+        self.域系统调用函数缓存.insert(符号.to_string(), fid);
         Ok(fid)
     }
 
@@ -486,8 +494,9 @@ impl 编译器 {
         // 输出缓冲需容纳完整 运行时值（32 字节），旧代码只分配 16 字节会越界写入小数@16/句柄@24。
         let 输出缓冲 = self.分配缓冲(构建器, 模块, 32)?;
 
-        // 声明并调用 智语言_系统调用(索引:u64, 参数:*const 运行时值, 参数数量:u64, 输出:*mut 运行时值)
-        let 系统调用函数 = self.取系统调用函数(模块)?;
+        // 声明并调用按域入口 智语言_系统调用_<域>(索引:u64, 参数:*const 运行时值, 参数数量:u64, 输出:*mut 运行时值)
+        // ⚡双模式⚡: 编译走各域 C ABI 入口（同一个 base::系统调用域::索引所属域 表）；解释走 base::系统调用()。
+        let 系统调用函数 = self.取域系统调用函数(模块, 索引)?;
         let 调用 = 模块.declare_func_in_func(系统调用函数, &mut 构建器.func);
         构建器.ins().call(调用, &[索引值, 数组指针, argc值, 输出缓冲]);
 

@@ -693,7 +693,7 @@ impl 编译器 {
         let 索引值 = 构建器.ins().iconst(types::I64, 索引 as i64);
         let argc值 = 构建器.ins().iconst(types::I64, argc as i64);
 
-        let 系统调用函数 = self.取系统调用函数(模块)?;
+        let 系统调用函数 = self.取域系统调用函数(模块, 索引)?;
         let 调用 = 模块.declare_func_in_func(系统调用函数, &mut 构建器.func);
         构建器.ins().call(调用, &[索引值, 数组指针, argc值, 输出缓冲]);
 

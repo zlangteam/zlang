@@ -36,8 +36,10 @@ pub struct 编译器 {
     pub 入口函数标识: Option<FuncId>,
     pub 优化器: Option<优化管线器>,
     pub 当前实参列表: Vec<cranelift_codegen::ir::Value>,
-    /// 智语言_系统调用 FuncId 缓存（避免跨函数重复 declare 签名冲突）
-    pub 系统调用函数标识: Option<FuncId>,
+    /// ⚡按需链接⚡ 按域系统调用 C ABI 入口 FuncId 缓存（键 = 导出符号名，如 `智语言_系统调用_核心基础`）。
+    /// 编译期索引是常量 ⇒ 按 `base::系统调用域::索引所属域` 选符号，目标文件只引用实际用到的域，
+    /// 链接器（/OPT:REF、--gc-sections）据此裁掉未引用域（网络/TLS/正则/JSON）。符号真相唯一来自 base。
+    pub 域系统调用函数缓存: HashMap<String, FuncId>,
     /// 智语言_注册外部函数 FuncId 缓存（FFI prologue 注册用）
     pub 注册外部函数标识: Option<FuncId>,
     /// 智语言_注册包装调度函数 FuncId 缓存（FFI prologue 设置 shim 分发用）
@@ -166,7 +168,7 @@ impl 编译器 {
             入口函数标识: None,
             优化器: Some(优化管线器::默认()),
             当前实参列表: Vec::new(),
-            系统调用函数标识: None,
+            域系统调用函数缓存: HashMap::new(),
             注册外部函数标识: None,
             注册包装调度函数标识: None,
             注册外部结构体布局标识: None,
@@ -240,12 +242,21 @@ impl 编译器 {
         //   · 12000 行单函数 = 45639 指令 → 无论 none/speed 均约 100s+（超大单函数耗时来自
         //     Cranelift define_function/lowering 本身，非 opt_level 可救 ⇒ 超阈值回退 none 以省掉
         //     speed 的额外优化开销，语义不变）。
-        flag_builder
-            .set(
-                "opt_level",
-                if 模块指令数 > 20000 { "none" } else { "speed" },
-            )
-            .unwrap();
+        // 优化级别：默认与「最快编译」沿用「>20000 指令回退 none，否则 speed」；
+        // 仅显式 `--最小编译`（速度与体积优化）且不超过阈值时改用 speed_and_size，
+        // 使该参数真正影响产物（此前 self.优化器 被赋值但未接入，三档产物完全相同）。
+        let 请求体积优化 = matches!(
+            self.优化器.as_ref().map(|o| o.级别),
+            Some(优化级别::速度与体积优化)
+        );
+        let 目标优化级别 = if 请求体积优化 && 模块指令数 <= 20000 {
+            "speed_and_size"
+        } else if 模块指令数 > 20000 {
+            "none"
+        } else {
+            "speed"
+        };
+        flag_builder.set("opt_level", 目标优化级别).unwrap();
         // IR 校验器（enable_verifier）只做 IR 合法性诊断，不改变生成代码的语义，
         // 但在 Cranelift 中对超大函数呈超线性开销（实测 8000 行单函数 define_function 18.8s → 3.6s）。
         // 与常见编译器一致：默认关闭；单元测试（cfg!(test)）与显式环境变量 智语言_校验IR=1
