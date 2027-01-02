@@ -7,7 +7,7 @@
 //   - 信号通道(): 返回信号接收端，可接入多路监听；终止时该通道断开。
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use crossbeam::channel::{self, Receiver, Sender};
@@ -19,6 +19,8 @@ pub struct 终止器内部 {
     // 信号发送端用 Option 包裹：触发时 take() 并 drop，使接收端断开
     信号发送端: Mutex<Option<Sender<()>>>,
     信号接收端: Receiver<()>,
+    /// 信号通道() 返回的桥接通道句柄（惰性创建、同一终止器复用：避免每次调用都新建通道 + 桥接线程）
+    信号桥接通道: OnceLock<u64>,
 }
 
 /// 终止器（Clone 仅克隆 Arc，底层共享同一终止信号）
@@ -33,6 +35,7 @@ impl 终止器 {
             已触发: AtomicBool::new(false),
             信号发送端: Mutex::new(Some(信号发送端)),
             信号接收端,
+            信号桥接通道: OnceLock::new(),
         }))
     }
 
@@ -63,5 +66,28 @@ impl 终止器 {
     /// 信号通道接收端（供多路监听注册"终止事件"）
     pub fn 信号接收端(&self) -> &Receiver<()> {
         &self.0.信号接收端
+    }
+
+    /// `终止器.信号通道()` 的桥接通道句柄（惰性创建一次，同一终止器多次调用返回同一通道句柄）。
+    /// 语义：容量 1 的桥接通道；未终止时起一个后台线程等待信号后发送并关闭，
+    /// 已终止时创建后立即同步关闭，使 `是否关闭()` 及时为真。
+    pub fn 信号桥接通道句柄(&self) -> u64 {
+        *self.0.信号桥接通道.get_or_init(|| {
+            let 通道id = crate::公共服务::创建通道句柄(1);
+            if let Some(桥接) = crate::公共服务::取通道(通道id) {
+                if self.是否终止() {
+                    桥接.关闭();
+                } else {
+                    let 桥接克隆 = 桥接.clone();
+                    let 信号 = self.信号接收端().clone();
+                    std::thread::spawn(move || {
+                        let _ = 信号.recv();
+                        let _ = 桥接克隆.发送(crate::公共服务::拥有值::整数(1));
+                        桥接克隆.关闭();
+                    });
+                }
+            }
+            通道id
+        })
     }
 }

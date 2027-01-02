@@ -3,7 +3,6 @@
 #![allow(private_interfaces)]
 
 use crate::虚拟机::*;
-use std::cmp::Reverse;
 use base::值类型::*;
 
 // 文件: 后端/解释器/src/虚拟机/并发执行器.rs
@@ -11,9 +10,20 @@ use base::值类型::*;
 
 impl crate::虚拟机::虚拟机 {
     pub(crate) fn 执行任务启动寄存器(&mut self) {
-        let _count = self.代码[self.指令指针]; self.指令指针 += 1;
-        let dest = self.解析操作数();
-        let task_value = self.读带标记操作数();
+        // 操作数编码：count = [dest] + [操作数1=任务函数] + [操作数2=任务参数(闭包形参实参, 可选)]
+        //（前端 是零开销发射：任务操作数数 = 完整实参.len().min(2)，2 参时 count=3）
+        // ⚡双模式⚡ 编译模式 任务启动 对闭包/匿名函数把 操作数2 作为任务参数传给闭包 thunk
+        //（命名函数路径忽略 操作数2）。此前此处只读 dest+操作数1 不读 操作数2 ⇒ count=3 时
+        // 字节流错位（操作数2 被当下一指令执行）⇒ 与编译模式分歧（实测：解释得空值报类型转换错误，
+        // 编译得正确结果）。
+        let count = self.代码[self.指令指针]; self.指令指针 += 1;
+        let dest = if count >= 1 {
+            self.解析操作数()
+        } else {
+            操作数源::立即值(运行时值::空值())
+        };
+        let task_value = if count >= 2 { self.读带标记操作数() } else { 运行时值::空值() };
+        let 任务参数: Option<运行时值> = if count >= 3 { Some(self.读带标记操作数()) } else { None };
 
         // 路径1：闭包环境（闭包句柄）
         if task_value.标签 == 标签_句柄 {
@@ -22,8 +32,13 @@ impl crate::虚拟机::虚拟机 {
                 if func_idx >= frontend::底层表示::模块结构::用户函数索引基址 {
                     let fi = func_idx - frontend::底层表示::模块结构::用户函数索引基址;
                     if fi < self.函数表.len() {
-                        let 参数: Vec<base::公共服务::拥有值> =
+                        // 闭包函数形参 = [捕获变量…, 闭包自身形参…]（见 函数转换.rs 闭包模式）；
+                        // 任务参数对应闭包自身唯一形参（若有）。
+                        let mut 参数: Vec<base::公共服务::拥有值> =
                             捕获变量.iter().map(|v| self.运行时值到拥有值(v)).collect();
+                        if let Some(tv) = 任务参数 {
+                            参数.push(self.运行时值到拥有值(&tv));
+                        }
                         let 字节码 = self.原始字节码.clone();
                         // ★ 2026-10-02（**F34 修复**）：**子 VM 继承父 VM 的全局变量表** ✗→✓
                         //   缺陷（**真双模分歧** ✗）：任务体内读「模块变量/常量」时，解释模式得 **空值** ✗
@@ -165,11 +180,29 @@ impl crate::虚拟机::虚拟机 {
         let dest = self.解析操作数();
         let arr_val = self.读带标记操作数();
 
-        let 句柄id列表: Vec<u64> = if arr_val.标签 == 标签_句柄 {
+        // ⚡双模式⚡ 与编译模式（核心系统函数 162/163 + 并发批量等待）一致：
+        // 任务数组元素必须都是有效任务句柄；非任务元素/无效 id 明确抛「类型错误」，
+        // 不再 filter_map 静默丢弃（否则结果数组缩短、下标错位）。
+        let mut 句柄id列表: Vec<u64> = Vec::new();
+        if arr_val.标签 == 标签_句柄 {
             if let Some(堆数据::数组(arr)) = 堆读取(arr_val.句柄) {
-                arr.iter().filter_map(|v| self.提取句柄id(v)).collect()
-            } else { vec![] }
-        } else { vec![] };
+                for v in arr.iter() {
+                    match self.提取句柄id(v) {
+                        Some(id) => {
+                            if base::公共服务::取任务(id).is_none() {
+                                self.触发异常("类型错误", "批量等待 的任务数组中含无效或非任务元素".to_string());
+                                return;
+                            }
+                            句柄id列表.push(id);
+                        }
+                        None => {
+                            self.触发异常("类型错误", "批量等待 的任务数组中含无效或非任务元素".to_string());
+                            return;
+                        }
+                    }
+                }
+            }
+        }
 
         if !句柄id列表.is_empty() {
             let 句柄列表: Vec<base::公共服务::任务句柄> = 
@@ -207,7 +240,10 @@ impl crate::虚拟机::虚拟机 {
     pub(crate) fn 执行任务让出寄存器(&mut self) {
         let count = self.代码[self.指令指针]; self.指令指针 += 1;
         let dest = if count >= 1 { Some(self.解析操作数()) } else { None };
-        self.任务让出_自愿();
+        // ⚡双模式⚡ 任务让出 = 让出当前 OS 线程时间片（V5 原生线程任务模型）。
+        // 与 base 系统函数 117 / 编译模式共用同一实现（base 任务_::任务让出），
+        // 不再走旧协作式任务表调度（已删除）。
+        base::公共服务::任务_::任务让出();
         if let Some(d) = dest { self.写结果(&d, 运行时值::空值()); }
     }
 
@@ -219,11 +255,26 @@ impl crate::虚拟机::虚拟机 {
 
         let 超时毫秒 = if timeout_val.标签 == 标签_整数 { timeout_val.整数 as u64 } else { 0 };
 
-        let 句柄id列表: Vec<u64> = if arr_val.标签 == 标签_句柄 {
+        let mut 句柄id列表: Vec<u64> = Vec::new();
+        if arr_val.标签 == 标签_句柄 {
             if let Some(堆数据::数组(arr)) = 堆读取(arr_val.句柄) {
-                arr.iter().filter_map(|v| self.提取句柄id(v)).collect()
-            } else { vec![] }
-        } else { vec![] };
+                for v in arr.iter() {
+                    match self.提取句柄id(v) {
+                        Some(id) => {
+                            if base::公共服务::取任务(id).is_none() {
+                                self.触发异常("类型错误", "批量等待 的任务数组中含无效或非任务元素".to_string());
+                                return;
+                            }
+                            句柄id列表.push(id);
+                        }
+                        None => {
+                            self.触发异常("类型错误", "批量等待 的任务数组中含无效或非任务元素".to_string());
+                            return;
+                        }
+                    }
+                }
+            }
+        }
 
         // 超时为 0 不特判：与编译模式一致，交给 base 的 批量等待超时 做「立即查询」——
         // 已完成任务返回真实结果，未完成的返回空值。
@@ -327,311 +378,4 @@ impl crate::虚拟机::虚拟机 {
         }
     }
 
-    pub(crate) fn 任务让出_自愿(&mut self) {
-        let 当前 = self.当前任务标识;
-        if 当前 > 0 {
-            if let Some(当前任务) = self.任务表.get_mut(&当前) {
-                当前任务.保存的指令指针 = self.指令指针;
-                当前任务.保存的局部变量表 = self.局部变量表.clone();
-                当前任务.保存的操作数栈 = self.操作数栈.clone();
-                当前任务.状态 = 任务状态::就绪;
-                self.任务就绪队列.push_back(当前);
-            }
-        } else {
-            self.主任务_保存 = Some((self.指令指针, self.局部变量表.clone(), self.操作数栈.clone(), self.局部变量基址));
-            self.主任务_就绪 = true;
-        }
-        self.调度下一任务();
-    }
-
-    pub(crate) fn 调度下一任务(&mut self) {
-        self.检查定时器();
-        if let Some(下一个) = self.任务就绪队列.pop_front() {
-            self.加载任务(下一个);
-            return;
-        }
-        if self.主任务_就绪 {
-            self.恢复主任务_简单();
-            return;
-        }
-        self.时间片计数器 = 1000;
-    }
-
-    pub(crate) fn 检查定时器(&mut self) {
-        let 当前步数 = self.执行步数;
-        let mut 过期条目: Vec<定时器条目> = vec![];
-        while let Some(Reverse(条目)) = self.定时器堆.peek() {
-            if 条目.截止步数 > 当前步数 { break; }
-            let Reverse(条目) = self.定时器堆.pop().unwrap();
-            if self.已取消定时器.contains(&条目.定时器标识) {
-                self.已取消定时器.remove(&条目.定时器标识);
-                continue;
-            }
-            过期条目.push(条目);
-        }
-
-        for 条目 in 过期条目 {
-            if 条目.任务标识 == 0 {
-                if let Some((ref task_list, ref dest)) = self.主程序批量等待超时 {
-                    let dest = dest.clone();
-                    let 任务列表 = task_list.clone();
-                    let 结果数组: Vec<运行时值> = 任务列表.iter()
-                        .map(|t| {
-                            if self.任务已完成(*t) { self.取任务结果(*t) }
-                            else { 运行时值::空值() }
-                        })
-                        .collect();
-                    let aid = 堆分配(堆数据::数组(结果数组));
-                    self.主程序批量等待超时 = None;
-                    self.主程序活跃定时器标识 = None;
-                    self.恢复主任务_带结果(dest, 运行时值::句柄(aid));
-                }
-                continue;
-            }
-
-            let 延期操作 = {
-                if let Some(ref c) = self.任务表.get(&条目.任务标识) {
-                    c.批量等待超时任务.as_ref().map(|(tl, d)| (条目.任务标识, tl.clone(), d.clone()))
-                } else { None }
-            };
-            if let Some((任务标识, 任务列表, dest)) = 延期操作 {
-                let 结果数组: Vec<运行时值> = 任务列表.iter()
-                    .map(|t| {
-                        if self.任务已完成(*t) { self.取任务结果(*t) }
-                        else { 运行时值::空值() }
-                    })
-                    .collect();
-                let aid = 堆分配(堆数据::数组(结果数组));
-                if let Some(c) = self.任务表.get_mut(&任务标识) {
-                    c.状态 = 任务状态::就绪;
-                    c.批量等待超时任务 = None;
-                    c.活跃定时器标识 = None;
-                }
-                self.写任务结果(任务标识, dest, 运行时值::句柄(aid));
-                self.任务就绪队列.push_back(任务标识);
-            }
-        }
-    }
-
-    pub(crate) fn 加载任务(&mut self, id: usize) {
-        if let Some(c) = self.任务表.get(&id) {
-            self.指令指针 = c.保存的指令指针;
-            self.局部变量表 = c.保存的局部变量表.clone();
-            self.操作数栈 = c.保存的操作数栈.clone();
-            self.当前任务标识 = id;
-            if let Some(c) = self.任务表.get_mut(&id) { c.状态 = 任务状态::运行中; }
-        }
-        self.当前帧含句柄 = true; // 保守：任务恢复的局部表可能含句柄槽（写任务结果等），返回时仍整帧清零
-        self.时间片计数器 = 1000;
-    }
-
-    pub(crate) fn 恢复主任务_简单(&mut self) {
-        if let Some((ip, locals, stack, base)) = self.主任务_保存.take() {
-            self.指令指针 = ip;
-            self.局部变量表 = locals;
-            self.操作数栈 = stack;
-            self.局部变量基址 = base;
-            self.当前任务标识 = 0;
-            self.主任务_就绪 = false;
-        }
-        self.当前帧含句柄 = true; // 保守：恢复的主任务帧可能含句柄槽
-        self.时间片计数器 = 1000;
-    }
-
-    pub(crate) fn 恢复主任务_带结果(&mut self, dest: 操作数源, 结果: 运行时值) {
-        if let Some((ip, locals, stack, base)) = self.主任务_保存.take() {
-            self.指令指针 = ip;
-            self.局部变量表 = locals;
-            self.操作数栈 = stack;
-            self.局部变量基址 = base;
-            self.当前任务标识 = 0;
-            self.主任务_就绪 = false;
-            self.主程序等待 = None;
-            self.主程序批量等待 = None;
-            self.主程序批量等待超时 = None;
-            self.主程序活跃定时器标识 = None;
-            self.当前帧含句柄 = true; // 保守：恢复的主任务帧可能含句柄槽
-            self.写结果(&dest, 结果);
-        }
-    }
-
-    pub(crate) fn 任务已完成(&self, 索引: usize) -> bool {
-        self.任务表.get(&索引).map(|c| c.状态 == 任务状态::完成).unwrap_or(true)
-    }
-
-    pub(crate) fn 取任务结果(&mut self, 索引: usize) -> 运行时值 {
-        self.任务表.get(&索引).and_then(|c| c.结果.clone()).unwrap_or(运行时值::空值())
-    }
-
-    pub(crate) fn 完成任务处理_异常(&mut self, 完成者: usize) {
-        let 结果 = 运行时值::空值();
-        let mut 唤醒_单个: Vec<(usize, 操作数源)> = vec![];
-        let mut 唤醒_批量: Vec<(usize, 操作数源)> = vec![];
-        let mut 唤醒_批量超时_待构建: Vec<(usize, 操作数源, Vec<usize>)> = vec![];
-        for (&id, c) in self.任务表.iter() {
-            if let Some((waiting_id, _)) = &c.等待任务 {
-                if *waiting_id == 完成者 && c.状态 == 任务状态::阻塞 {
-                    唤醒_单个.push((id, c.等待任务.as_ref().unwrap().1.clone()));
-                }
-            }
-            if let Some((ref task_list, _)) = &c.批量等待任务 {
-                if task_list.contains(&完成者) && task_list.iter().all(|t| self.任务已完成(*t)) {
-                    唤醒_批量.push((id, c.批量等待任务.as_ref().unwrap().1.clone()));
-                }
-            }
-            if let Some((ref task_list, ref dest)) = &c.批量等待超时任务 {
-                if task_list.contains(&完成者) && task_list.iter().all(|t| self.任务已完成(*t)) {
-                    唤醒_批量超时_待构建.push((id, dest.clone(), task_list.clone()));
-                }
-            }
-        }
-        let mut 唤醒_批量超时: Vec<(usize, 操作数源, 运行时值)> = vec![];
-        for (id, dest, task_list) in 唤醒_批量超时_待构建 {
-            let 结果数组: Vec<运行时值> = task_list.iter().map(|t| self.取任务结果(*t)).collect();
-            let aid = 堆分配(堆数据::数组(结果数组));
-            唤醒_批量超时.push((id, dest, 运行时值::句柄(aid)));
-        }
-        for (id, dest) in 唤醒_单个 {
-            if let Some(c) = self.任务表.get_mut(&id) { c.状态 = 任务状态::就绪; c.等待任务 = None; }
-            self.写任务结果(id, dest, 结果);
-            self.任务就绪队列.push_back(id);
-        }
-        for (id, dest) in 唤醒_批量 {
-            if let Some(c) = self.任务表.get_mut(&id) { c.状态 = 任务状态::就绪; c.批量等待任务 = None; }
-            self.写任务结果(id, dest, 结果);
-            self.任务就绪队列.push_back(id);
-        }
-        for (id, dest, 结果数组) in 唤醒_批量超时 {
-            let timer_id = self.任务表.get(&id).and_then(|c| c.活跃定时器标识);
-            if let Some(tid) = timer_id { self.已取消定时器.insert(tid); }
-            if let Some(c) = self.任务表.get_mut(&id) { c.状态 = 任务状态::就绪; c.批量等待超时任务 = None; c.活跃定时器标识 = None; }
-            self.写任务结果(id, dest, 结果数组);
-            self.任务就绪队列.push_back(id);
-        }
-        let 唤醒主 = self.主程序等待.as_ref().map(|(t,_)| *t == 完成者).unwrap_or(false);
-        let 主批量就绪 = if let Some((ref task_list, _)) = &self.主程序批量等待 {
-            task_list.contains(&完成者) && task_list.iter().all(|t| self.任务已完成(*t))
-        } else { false };
-        let 主批量超时就绪 = if let Some((ref task_list, _)) = &self.主程序批量等待超时 {
-            task_list.contains(&完成者) && task_list.iter().all(|t| self.任务已完成(*t))
-        } else { false };
-        if 唤醒主 {
-            let (_, dest) = self.主程序等待.take().unwrap();
-            self.恢复主任务_带结果(dest, 结果);
-            return;
-        }
-        if 主批量就绪 {
-            let (_, dest) = self.主程序批量等待.take().unwrap();
-            self.恢复主任务_带结果(dest, 运行时值::空值());
-            return;
-        }
-        if 主批量超时就绪 {
-            if let Some(tid) = self.主程序活跃定时器标识.take() { self.已取消定时器.insert(tid); }
-            let (task_list, dest) = self.主程序批量等待超时.take().unwrap();
-            let 结果数组: Vec<运行时值> = task_list.iter().map(|t| self.取任务结果(*t)).collect();
-            let aid = 堆分配(堆数据::数组(结果数组));
-            self.恢复主任务_带结果(dest, 运行时值::句柄(aid));
-            return;
-        }
-        self.调度下一任务();
-    }
-
-    pub(crate) fn 完成任务处理(&mut self, 完成者: usize, 结果: 运行时值) {
-        if let Some(c) = self.任务表.get_mut(&完成者) {
-            c.结果 = Some(结果);
-            c.状态 = 任务状态::完成;
-        }
-        let mut 唤醒_单个: Vec<(usize, 操作数源)> = vec![];
-        let mut 唤醒_批量: Vec<(usize, 操作数源)> = vec![];
-        let mut 唤醒_批量超时_待构建: Vec<(usize, 操作数源, Vec<usize>)> = vec![];
-        for (&id, c) in self.任务表.iter() {
-            if let Some((waiting_id, _)) = &c.等待任务 {
-                if *waiting_id == 完成者 && c.状态 == 任务状态::阻塞 {
-                    唤醒_单个.push((id, c.等待任务.as_ref().unwrap().1.clone()));
-                }
-            }
-            if let Some((ref task_list, _)) = &c.批量等待任务 {
-                if task_list.contains(&完成者) && task_list.iter().all(|t| self.任务已完成(*t)) {
-                    唤醒_批量.push((id, c.批量等待任务.as_ref().unwrap().1.clone()));
-                }
-            }
-            if let Some((ref task_list, ref dest)) = &c.批量等待超时任务 {
-                if task_list.contains(&完成者) && task_list.iter().all(|t| self.任务已完成(*t)) {
-                    唤醒_批量超时_待构建.push((id, dest.clone(), task_list.clone()));
-                }
-            }
-        }
-        let mut 唤醒_批量超时: Vec<(usize, 操作数源, 运行时值)> = vec![];
-        for (id, dest, task_list) in 唤醒_批量超时_待构建 {
-            let 结果数组: Vec<运行时值> = task_list.iter().map(|t| self.取任务结果(*t)).collect();
-            let aid = 堆分配(堆数据::数组(结果数组));
-            唤醒_批量超时.push((id, dest, 运行时值::句柄(aid)));
-        }
-        for (id, dest) in 唤醒_单个 {
-            if let Some(c) = self.任务表.get_mut(&id) { c.状态 = 任务状态::就绪; c.等待任务 = None; }
-            self.写任务结果(id, dest, 结果);
-            self.任务就绪队列.push_back(id);
-        }
-        for (id, dest) in 唤醒_批量 {
-            if let Some(c) = self.任务表.get_mut(&id) { c.状态 = 任务状态::就绪; c.批量等待任务 = None; }
-            self.写任务结果(id, dest, 结果);
-            self.任务就绪队列.push_back(id);
-        }
-        for (id, dest, 结果数组) in 唤醒_批量超时 {
-            let timer_id = self.任务表.get(&id).and_then(|c| c.活跃定时器标识);
-            if let Some(tid) = timer_id { self.已取消定时器.insert(tid); }
-            if let Some(c) = self.任务表.get_mut(&id) { c.状态 = 任务状态::就绪; c.批量等待超时任务 = None; c.活跃定时器标识 = None; }
-            self.写任务结果(id, dest, 结果数组);
-            self.任务就绪队列.push_back(id);
-        }
-        let 唤醒主 = self.主程序等待.as_ref().map(|(t,_)| *t == 完成者).unwrap_or(false);
-        let 主批量就绪 = if let Some((ref task_list, _)) = &self.主程序批量等待 {
-            task_list.contains(&完成者) && task_list.iter().all(|t| self.任务已完成(*t))
-        } else { false };
-        let 主批量超时就绪 = if let Some((ref task_list, _)) = &self.主程序批量等待超时 {
-            task_list.contains(&完成者) && task_list.iter().all(|t| self.任务已完成(*t))
-        } else { false };
-        if 唤醒主 {
-            let (_, dest) = self.主程序等待.take().unwrap();
-            self.恢复主任务_带结果(dest, 结果);
-            return;
-        }
-        if 主批量就绪 {
-            let (_, dest) = self.主程序批量等待.take().unwrap();
-            self.恢复主任务_带结果(dest, 运行时值::空值());
-            return;
-        }
-        if 主批量超时就绪 {
-            if let Some(tid) = self.主程序活跃定时器标识.take() { self.已取消定时器.insert(tid); }
-            let (task_list, dest) = self.主程序批量等待超时.take().unwrap();
-            let 结果数组: Vec<运行时值> = task_list.iter().map(|t| self.取任务结果(*t)).collect();
-            let aid = 堆分配(堆数据::数组(结果数组));
-            self.恢复主任务_带结果(dest, 运行时值::句柄(aid));
-            return;
-        }
-        self.调度下一任务();
-    }
-
-    pub(crate) fn 写任务结果(&mut self, tid: usize, dest: 操作数源, 结果: 运行时值) {
-        if let Some(c) = self.任务表.get_mut(&tid) {
-            if let 操作数源::寄存器(idx) = dest {
-                while c.保存的局部变量表.len() <= idx {
-                    c.保存的局部变量表.push(运行时值::空值());
-                }
-                c.保存的局部变量表[idx] = 结果;
-            }
-        }
-    }
-
-    pub(crate) fn 任务让出(&mut self) { self.任务让出_自愿(); }
-
-    pub(crate) fn 处理阻塞(&mut self, 原因: &阻塞原因) {
-        match 原因 {
-            阻塞原因::休眠(截止时间) => {
-                if std::time::Instant::now() >= *截止时间 { self.任务状态 = 任务运行状态::运行中; self.阻塞原因 = None; }
-                else { self.任务让出(); }
-            }
-            _ => { self.任务让出(); }
-        }
-    }
 }

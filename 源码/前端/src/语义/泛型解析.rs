@@ -25,13 +25,23 @@ impl<'a> 语义分析器<'a> {
         // 命名参数重排：将含名称的实参按 形参名称列表 排序；无命名参数时保持原顺序
         let 形参名称列表: Vec<String> = 原始定义.形参列表.iter().map(|p| p.名称.clone()).collect();
         let 形参数量 = 形参名称列表.len();
-        let 有序实参值: Vec<语法表达式> = if 实参列表.iter().any(|a| a.名称.is_some()) {
+        // 命名实参乱序时的求值次序（形参位置 → 源码次序），与普通函数调用同义；
+        // 降级层据此按源码书写顺序求值（与 Python/C# 等主流一致）。
+        let mut 命名求值顺序: Option<Vec<usize>> = None;
+        let mut 高层表示实参: Vec<高层表示表达式> = Vec::new();
+        if 实参列表.iter().any(|a| a.名称.is_some()) {
             let mut 已排序: Vec<Option<语法表达式>> = vec![None; 形参数量];
+            let mut 源序: Vec<usize> = vec![usize::MAX; 形参数量];
+            let mut 源码序计数 = 0usize;
             let mut 下一位置 = 0usize;
             for 实参 in 实参列表 {
                 if let Some(参数名) = &实参.名称 {
                     match 形参名称列表.iter().position(|n| n == 参数名) {
-                        Some(位置索引) => { 已排序[位置索引] = Some(实参.值.clone()); }
+                        Some(位置索引) => {
+                            已排序[位置索引] = Some(实参.值.clone());
+                            源序[位置索引] = 源码序计数;
+                            源码序计数 += 1;
+                        }
                         None => {
                             self.报错(&format!("函数【{}】没有名为【{}】的形参", 函数名, 参数名), 位置);
                             return Err(());
@@ -41,6 +51,8 @@ impl<'a> 语义分析器<'a> {
                     while 下一位置 < 形参数量 && 已排序[下一位置].is_some() { 下一位置 += 1; }
                     if 下一位置 < 形参数量 {
                         已排序[下一位置] = Some(实参.值.clone());
+                        源序[下一位置] = 源码序计数;
+                        源码序计数 += 1;
                         下一位置 += 1;
                     } else {
                         self.报错(&format!("函数【{}】的实参数量超出形参数量", 函数名), 位置);
@@ -48,15 +60,44 @@ impl<'a> 语义分析器<'a> {
                     }
                 }
             }
-            已排序.into_iter().filter_map(|x| x).collect()
+            // 按形参位置转 HIR；缺省位置用默认值补齐（默认值在显式实参之后按形参位置求值）
+            let 短名 = 函数名.rsplit('/').next().unwrap_or(函数名).to_string();
+            let 默认值来源 = self.普通函数默认值.get(函数名)
+                .or_else(|| self.普通函数默认值.get(&短名))
+                .cloned();
+            let mut 序列表 = Vec::new();
+            for (位置索引, 项) in 已排序.into_iter().enumerate() {
+                if let Some(实参) = 项 {
+                    高层表示实参.push(self.分析表达式(&实参)?);
+                    序列表.push(源序[位置索引]);
+                } else if let Some(Some(默认表达式)) = 默认值来源.as_ref().and_then(|d| d.get(位置索引)) {
+                    高层表示实参.push(默认表达式.clone());
+                    序列表.push(源码序计数);
+                    源码序计数 += 1;
+                }
+            }
+            if 序列表.iter().enumerate().any(|(i, 序)| *序 != i) {
+                命名求值顺序 = Some(序列表);
+            }
         } else {
-            实参列表.iter().map(|a| a.值.clone()).collect()
-        };
-
-        // 先分析所有实参
-        let mut 高层表示实参 = Vec::new();
-        for 实参 in &有序实参值 {
-            高层表示实参.push(self.分析表达式(实参)?);
+            for 实参 in 实参列表 {
+                高层表示实参.push(self.分析表达式(&实参.值)?);
+            }
+            // 位置实参：缺省的尾部默认参数按形参位置补齐（在显式实参之后求值，顺序不变）
+            if 高层表示实参.len() < 形参数量 {
+                let 短名 = 函数名.rsplit('/').next().unwrap_or(函数名).to_string();
+                let 默认值来源 = self.普通函数默认值.get(函数名)
+                    .or_else(|| self.普通函数默认值.get(&短名))
+                    .cloned();
+                while 高层表示实参.len() < 形参数量 {
+                    let 缺位 = 高层表示实参.len();
+                    if let Some(Some(默认表达式)) = 默认值来源.as_ref().and_then(|d| d.get(缺位)) {
+                        高层表示实参.push(默认表达式.clone());
+                    } else {
+                        break;
+                    }
+                }
+            }
         }
 
         // 类型参数映射基于已重排的实参继续推断（下方沿用 原始定义）
@@ -115,6 +156,7 @@ impl<'a> 语义分析器<'a> {
         // 检查缓存
         if self.单态化缓存.contains_key(&单态化名称) {
             return Ok(高层表示表达式::调用 {
+                命名求值顺序: 命名求值顺序.clone(),
                     位置: 源码位置::默认(),
                 函数名: 单态化名称,
                 实参列表: 高层表示实参,
@@ -160,6 +202,7 @@ impl<'a> 语义分析器<'a> {
             }).ok();
 
         Ok(高层表示表达式::调用 {
+            命名求值顺序,
                     位置: 源码位置::默认(),
             函数名: 单态化名称,
             实参列表: 高层表示实参,
